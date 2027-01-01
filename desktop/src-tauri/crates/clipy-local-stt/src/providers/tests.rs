@@ -1157,6 +1157,7 @@ fn clipy_posts_wav_with_the_clipy_token_and_reads_the_deepgram_answer() {
         token: KEY.into(),
         base_url: format!("{}/", server.base()),
         keyterms: vec![],
+        ogg: None,
     };
     let t = transcribe_with_provider(&audio(2.0, &[]), &config, &CancelToken::new()).unwrap();
     assert_eq!(t.segments[0].text, "Hello from Clipy.");
@@ -1178,6 +1179,57 @@ fn clipy_posts_wav_with_the_clipy_token_and_reads_the_deepgram_answer() {
     assert_eq!(r.header("content-type"), Some("audio/wav"));
     assert_eq!(&r.body[..4], b"RIFF");
     assert!(!format!("{config:?}").contains(KEY));
+}
+
+/// A server that takes compressed audio with `status`, and any WAV.
+fn clipy_answering_ogg_with(status: u16) -> TestServer {
+    TestServer::start(move |r| match r.header("content-type") {
+        Some("audio/ogg") if status != 200 => {
+            Reply::json(status, json!({ "err_msg": "No." })).with_header("retry-after", "0")
+        }
+        _ => Reply::json(
+            200,
+            json!({ "results": { "utterances": [{ "start": 0.2, "end": 1.4, "transcript": "Hello." }] } }),
+        ),
+    })
+}
+
+fn clipy_with_ogg(server: &TestServer) -> ProviderConfig {
+    ProviderConfig::Clipy {
+        token: KEY.into(),
+        base_url: server.base(),
+        keyterms: vec![],
+        ogg: Some(Arc::new(b"OggS the same audio".to_vec())),
+    }
+}
+
+#[test]
+fn clipy_gets_the_compressed_audio_when_there_is_one() {
+    let server = clipy_answering_ogg_with(200);
+    let t = transcribe_with_provider(&audio(2.0, &[]), &clipy_with_ogg(&server), &CancelToken::new()).unwrap();
+    assert_eq!(t.segments[0].text, "Hello.");
+    let sent = server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].header("content-type"), Some("audio/ogg"));
+    assert_eq!(sent[0].body, b"OggS the same audio");
+}
+
+#[test]
+fn clipy_gets_the_wav_when_it_refuses_the_compressed_audio() {
+    for status in [400, 402, 413, 415] {
+        let server = clipy_answering_ogg_with(status);
+        let t = transcribe_with_provider(&audio(2.0, &[]), &clipy_with_ogg(&server), &CancelToken::new()).unwrap();
+        assert_eq!(t.segments[0].text, "Hello.", "{status}");
+        let sent = server.requests();
+        assert_eq!(sent.len(), 2, "{status}");
+        assert_eq!(&sent[1].body[..4], b"RIFF", "{status}");
+    }
+    // Signed out, or a server that is down, is no reason to send more.
+    for status in [401, 500] {
+        let server = clipy_answering_ogg_with(status);
+        transcribe_with_provider(&audio(2.0, &[]), &clipy_with_ogg(&server), &CancelToken::new()).unwrap_err();
+        assert_eq!(server.requests().len(), 1, "{status}");
+    }
 }
 
 #[test]
@@ -1202,6 +1254,7 @@ fn clipy_sends_dictionary_words_as_keyterms() {
         token: KEY.into(),
         base_url: server.base(),
         keyterms: words,
+        ogg: None,
     };
     transcribe_with_provider(&audio(2.0, &[]), &config, &CancelToken::new()).unwrap();
     let url = &server.requests()[0].url;
@@ -1231,6 +1284,7 @@ fn clipy_multi_answer_takes_the_language_heard_most() {
         token: KEY.into(),
         base_url: server.base(),
         keyterms: vec![],
+        ogg: None,
     };
     let t = transcribe_with_provider(&audio(2.0, &[]), &config, &CancelToken::new()).unwrap();
     assert_eq!(t.language.as_deref(), Some("hi"));
@@ -1252,6 +1306,7 @@ fn clipy_errors_show_clipys_message() {
                 token: KEY.into(),
                 base_url: server.base(),
                 keyterms: vec![],
+                ogg: None,
             },
             &CancelToken::new(),
         )

@@ -1,9 +1,10 @@
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_store::StoreExt;
 
-const COLORS: [&str; 6] = [
-    "#ff4d29", "#ffcc33", "#34d399", "#38bdf8", "#c084fc", "#ffffff",
-];
+use crate::custom_colors::is_hex_color;
+
+/// The palette's first colour. Any other, ready-made or picked, may be saved.
+const DEFAULT_COLOR: &str = "#ff4d29";
 
 #[tauri::command]
 pub fn get_annotation_color(app: AppHandle) -> String {
@@ -13,15 +14,15 @@ pub fn get_annotation_color(app: AppHandle) -> String {
         .and_then(|value| {
             value
                 .as_str()
-                .filter(|color| COLORS.contains(color))
+                .filter(|color| is_hex_color(color))
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| COLORS[0].to_string())
+        .unwrap_or_else(|| DEFAULT_COLOR.to_string())
 }
 
 #[tauri::command]
 pub fn set_annotation_color(app: AppHandle, color: String) -> Result<(), String> {
-    if !COLORS.contains(&color.as_str()) {
+    if !is_hex_color(&color) {
         return Err("Unknown annotation color".into());
     }
     let store = app

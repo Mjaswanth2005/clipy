@@ -23,17 +23,22 @@ mod guide;
 mod hindi;
 mod history;
 mod instant;
+mod logins;
 mod look;
+mod orders;
 mod parse;
 mod pick;
 mod picture;
 mod planner;
 mod pointed;
+mod question;
 mod recording;
 mod run;
 pub mod safety;
 mod saved;
+mod script;
 mod sentence;
+mod share;
 mod sites;
 pub mod skyfall;
 mod system;
@@ -46,15 +51,20 @@ pub use config::{
 };
 pub use control::ActHandle;
 pub use event::{
-    ActEvent, Bounds, Outcome, PauseReason, RecordingScope, Shape, StepStatus, Timings,
+    ActEvent, Bounds, Outcome, PauseReason, RecordingScope, Shape, StepOutcome, StepStatus, Timings,
 };
 pub use guide::{Front, Guide, Material, MaterialLine};
 pub use instant::instant;
+pub use logins::{login_place, Login, LoginStore, Logins, Secret};
 pub use parse::{parse_batch, parse_keys, parse_line, ParseError};
 pub use pick::{Control, Controls, Picker, Picks, PICK_TIMEOUT};
+pub use planner::DEEPSEEK;
 pub use pointed::Pointed;
+pub use question::{ask, can_ask};
 pub use saved::{Draft, DraftText, SaveError, SavedTask, SavedTasks, Unsaveable};
+pub use script::{script, Script, ScriptStep, MAX_SCRIPT_STEPS};
 pub use sentence::{ending, says_more, says_nothing, says_stop, Ending, Heard, Sentence};
+pub use share::{to_share, Names, Shared, SharedStep, StaysHere};
 
 pub use teach::{
     forget, lesson, sounds_like_a_lesson, teach, Lesson, NotTaught, Taught, MAX_TAUGHT,
@@ -114,10 +124,25 @@ pub fn repeat(
     Some(start(saved.task.clone(), config))
 }
 
+/// Runs a test script, step by step ([`script`]). With one that was saved,
+/// what passed before is done the same way again, without a model. `config`
+/// can have none for that: a script with no lines.
+pub fn run_script(
+    script: Script,
+    mut config: ActConfig,
+) -> (ActHandle, UnboundedReceiver<ActEvent>) {
+    let task = script.text();
+    config.script = Some(script);
+    config.before = Vec::new();
+    config.talking = false;
+    start(task, config)
+}
+
 /// A run that has its driver and its model up and waits for the task: made
 /// while the person still says it. Dropping it ends both.
 pub struct Prepared {
     waits: oneshot::Sender<Given>,
+    words: UnboundedSender<(String, Vec<Before>)>,
     made_for: String,
 }
 
@@ -136,22 +161,47 @@ fn made_for(config: &ActConfig) -> String {
 /// Gets everything ready for a run with this configuration. It reads the
 /// window once and tells nobody outside this computer anything.
 pub fn prepare(config: ActConfig) -> Prepared {
-    let (waits, given) = oneshot::channel::<Given>();
+    let (waits, mut given) = oneshot::channel::<Given>();
+    let (words, mut so_far) = unbounded_channel();
     let made_for = made_for(&config);
     // When there is no thread, `waits` has no other end and `start` says so.
     let _ = on_a_thread(move |runtime| {
         runtime.block_on(async {
-            let warm = tokio::spawn(run::warm_ahead(config));
-            match tokio::time::timeout(PREPARED_FOR, given).await {
-                Ok(Ok(given)) => given.run(Some(warm)).await,
-                _ => warm.abort(),
+            let mut warm = tokio::spawn(run::warm_ahead(config.clone()));
+            let until = tokio::time::Instant::now() + PREPARED_FOR;
+            loop {
+                tokio::select! {
+                    biased;
+                    given = &mut given => {
+                        return match given {
+                            Ok(given) => given.run(Some(warm)).await,
+                            Err(_) => warm.abort(),
+                        };
+                    }
+                    Some((task, before)) = so_far.recv() => {
+                        warm = tokio::spawn(run::ask_ahead(warm, config.clone(), task, before));
+                    }
+                    () = tokio::time::sleep_until(until) => return warm.abort(),
+                }
             }
         });
     });
-    Prepared { waits, made_for }
+    Prepared {
+        waits,
+        words,
+        made_for,
+    }
 }
 
 impl Prepared {
+    /// Asks the model already, at a pause that may be the end of the task: so
+    /// the window and `task` go to it. Nothing is done with the answer unless
+    /// [`start`](Self::start) comes with the same words and the same `before`,
+    /// and the window still looks the same. Asking again drops the one before.
+    pub fn ask_ahead(&self, task: String, before: Vec<Before>) {
+        let _ = self.words.send((task, before));
+    }
+
     /// Like [`start`], without the wait.
     pub fn start(
         self,

@@ -33,7 +33,9 @@
 //!   shortcut (Fn+F1, Fn+arrow, Option+letter) never starts anything.
 //! - It never starts over a recording that is already running (a person's
 //!   or an agent's), and a take stopped from the recording controls still
-//!   pastes, since the user asked for it.
+//!   pastes, since the user asked for it. The exception is a dictation,
+//!   which runs beside the recording (`dictates_beside`): it opens its own
+//!   microphone stream and shares nothing with the recorder.
 //! - The paste never waits for moment selection, and waits for a
 //!   downloaded model only briefly (`FINAL_WORDS_WAIT`): past that it pastes
 //!   the words already heard live. The AREC path is usable at once (it says
@@ -42,7 +44,8 @@
 //!   notification says what happened. A dictation keeps nothing: its audio
 //!   lives in memory until the paste.
 //! - A recording that starts during a dictation wins: the dictation ends
-//!   with nothing pasted and says so.
+//!   with nothing pasted and says so. One that was running before the
+//!   dictation began does not end it, and neither does its stop.
 //!
 //! Windows: Show and Dictate. The keys are read by
 //! polling `GetAsyncKeyState` every 15 ms, the same model as the Mac's
@@ -54,12 +57,16 @@
 //! length of the take. Dictation's words come from the model
 //! downloaded in Settings → Transcription, run on the PC after the release;
 //! a Show take is a Local take transcribed by that model or by Clipy. Both
-//! paste with Ctrl+V (`SendInput`). Allowed Windows keys: Ctrl, Right Ctrl
-//! (dictate default), Right Shift (show default) and F1 to F20
+//! paste with Ctrl+V (`SendInput`). Allowed Windows keys: Ctrl+Win (dictate
+//! default) and Alt+Win (show default), two modifiers held together
+//! (`win_pair`), and on their own Ctrl, Right Ctrl, Right Shift and F1 to F20
 //! (`win_allowed`).
-//! Alt is refused (letting it go alone opens the focused app's menu, which
-//! would take the paste), and so is the Windows key (Win+H is Windows' own
-//! voice typing, and Win+letter shortcuts are everywhere).
+//! Alt alone is refused (letting it go opens the focused app's menu, which
+//! would take the paste), and so is the Windows key alone (Win+H is Windows'
+//! own voice typing, and Win+letter shortcuts are everywhere). A pair would do
+//! both as it is let go, so Clipy presses a key that means nothing while the
+//! pair is down (`PairMask`), and neither the menu nor Start opens. A third
+//! key pressed with a pair is a shortcut of Windows' and still works.
 //!
 //! Linux (X11): the Windows design, run by the same code (`win`). The keys
 //! are polled every 15 ms with the core protocol's `QueryKeymap` (which keys
@@ -68,8 +75,8 @@
 //! the Windows key codes (`x11_keys`) so `win_read_keys` and
 //! `win_captured_key` read them unchanged. It is opt in: no key is set
 //! until the user picks one in Settings → Shortcuts, and until then nothing
-//! reads the keyboard. The same keys as Windows are allowed (Alt opens menus
-//! and Super belongs to the desktop here too). Dictation uses the model of
+//! reads the keyboard. The same single keys as Windows are allowed, and no
+//! pair (Alt opens menus and Super belongs to the desktop here). Dictation uses the model of
 //! Clipy Local's transcription settings when it is downloaded, else the one
 //! chosen in Settings → Transcription. Wayland gives no app the keyboard
 //! state, so talk is off there.
@@ -196,6 +203,12 @@ const WORDS_WAIT: Duration = Duration::from_secs(6);
 /// cold or slow model no longer holds the paste.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const FINAL_WORDS_WAIT: Duration = Duration::from_millis(1200);
+/// The same on a Mac whose Show takes are transcribed after Stop (Clipy cloud
+/// or a provider's key) when nothing was heard live. Six seconds pasted the
+/// path alone on takes whose words came at eight. The dictation pill shows its
+/// working dots meanwhile.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CLOUD_WORDS_WAIT: Duration = Duration::from_secs(20);
 /// Windows and Linux: how long a show take's paste waits for its words. They
 /// transcribe the take after it stops (Clipy cloud or a model on this PC),
 /// with no live words to fall back on, so six seconds pasted the path alone
@@ -215,6 +228,10 @@ const DO_KEY_STORE: &str = "do_key";
 /// Clipy was set up here while it was another key, else "new"
 /// (`note_do_default`).
 const DO_DEFAULT_STORE: &str = "do_default";
+/// Windows: the default keys of Show and Dictate, as this install met them:
+/// "moved" when Clipy was set up here while they were Right Shift and Right
+/// Ctrl, else "new" (`note_talk_defaults`).
+const TALK_DEFAULT_STORE: &str = "talk_pair_default";
 /// Pause playing media for the length of a take. Off unless turned on.
 const PAUSE_MEDIA_STORE: &str = "talk_pause_media";
 /// Play a short sound when a take starts and ends. On unless turned off.
@@ -253,16 +270,23 @@ impl TalkKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TalkKey {
     Off,
-    /// Either Option key.
-    Option,
-    /// The default. Either Option was, until 2026-12-24: pressed twice it also
-    /// opens Claude. Control was, briefly, but clashed with Flare.
+    /// The default: either Option key. Pressed twice it also opens Claude, so
+    /// Clipy keeps the second tap to itself (`claim_wanted`). Control was the
+    /// default, briefly, but clashed with Flare.
     #[default]
+    Option,
     RightOption,
     /// Either Control key. Holding it during a take is also Flare.
     Control,
-    /// The right Ctrl key alone (Windows' default dictate key).
+    /// The right Ctrl key alone (Windows' default dictate key until
+    /// 2026-12-29).
     RightControl,
+    /// Windows: either Ctrl and either Windows key, held together. The default
+    /// dictate key there.
+    ControlWin,
+    /// Windows: either Alt and either Windows key, held together. The default
+    /// show key there.
+    AltWin,
     /// The Fn / Globe key.
     Fn,
     RightShift,
@@ -290,7 +314,8 @@ const FUNCTION_KEYCODES: [u16; 20] = [
 
 impl TalkKey {
     /// Whether two keys share a physical key, so one press would start both
-    /// kinds of take: the same key, or Option (either side) with Right Option.
+    /// kinds of take: the same key, Option (either side) with Right Option, or
+    /// Ctrl+Win with a Ctrl key.
     pub(crate) fn overlaps(self, other: Self) -> bool {
         if self == Self::Off || other == Self::Off {
             return false;
@@ -302,6 +327,9 @@ impl TalkKey {
                     | (Self::RightOption, Self::Option)
                     | (Self::Control, Self::RightControl)
                     | (Self::RightControl, Self::Control)
+                    // The Ctrl of the pair goes down first as often as not.
+                    | (Self::ControlWin, Self::Control | Self::RightControl)
+                    | (Self::Control | Self::RightControl, Self::ControlWin)
             )
     }
 
@@ -312,6 +340,8 @@ impl TalkKey {
             "right_option" => Some(Self::RightOption),
             "control" => Some(Self::Control),
             "right_control" => Some(Self::RightControl),
+            "ctrl_win" => Some(Self::ControlWin),
+            "alt_win" => Some(Self::AltWin),
             "fn" => Some(Self::Fn),
             "right_shift" => Some(Self::RightShift),
             "right_command" => Some(Self::RightCommand),
@@ -330,6 +360,8 @@ impl TalkKey {
             Self::RightOption => "right_option",
             Self::Control => "control",
             Self::RightControl => "right_control",
+            Self::ControlWin => "ctrl_win",
+            Self::AltWin => "alt_win",
             Self::Fn => "fn",
             Self::RightShift => "right_shift",
             Self::RightCommand => "right_command",
@@ -395,7 +427,9 @@ pub(crate) struct TalkKeys {
 /// common shortcut (code completion in VS Code, switching input languages
 /// on the Mac, the IME on Windows) and must keep working. Right Ctrl is
 /// fine: nobody reaches for Space with their right thumb while their right
-/// pinky holds Right Ctrl for completion.
+/// pinky holds Right Ctrl for completion. Ctrl+Win+Space is Windows' own way
+/// back to the previous input language, and Alt+Win+Space opens PowerToys'
+/// Command Palette; while the pair is a talk key, Clipy has them.
 pub(crate) fn space_hands_free(key: TalkKey) -> bool {
     !matches!(key, TalkKey::Off | TalkKey::Control | TalkKey::RightCommand | TalkKey::Combo(_))
 }
@@ -431,6 +465,12 @@ pub(crate) struct TalkTracker {
     stop_on_any_press: bool,
     /// One clean tap starts a hands-free take (Do mode).
     tap_starts: bool,
+    /// Holding the key does something else (it draws, `taps_only`): only a
+    /// double tap starts a take, and only a tap ends it.
+    hold_draws: bool,
+    /// With `hold_draws`, this press is the second of a double tap: it starts
+    /// the take when it is let go as a tap, because held on it draws.
+    second_tap: bool,
     /// When a tap last started one. The second tap of a double tap does not
     /// end it again.
     tapped_on: Option<u64>,
@@ -485,6 +525,15 @@ impl TalkTracker {
         }
     }
 
+    /// Whether holding the key draws now (`taps_only`). A hold that began as
+    /// the other kind counts as neither until it is let go.
+    pub(crate) fn set_hold_draws(&mut self, draws: bool) {
+        if self.hold_draws != draws {
+            self.hold_draws = draws;
+            self.swallow |= self.down_since.is_some();
+        }
+    }
+
     /// Do mode began the next hands-free take without a key.
     pub(crate) fn resume(&mut self) {
         self.active = Some(TalkMode::HandsFree);
@@ -502,8 +551,26 @@ impl TalkTracker {
             wait_release: true,
             stop_on_any_press: self.stop_on_any_press,
             tap_starts: self.tap_starts,
+            hold_draws: self.hold_draws,
             ..Self::default()
         };
+    }
+
+    /// Whether the talk key itself is Clipy's right now: the next press would
+    /// be the second tap of a double tap, or is that press and still down.
+    /// The first tap has gone to every app by then, so each saw one tap.
+    /// Not while holding it draws: Flare could not see a key kept from the
+    /// system, and the second press may be a stroke.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn claim_wanted(&self, now_ms: u64) -> bool {
+        match self.down_since {
+            Some(_) => self.swallow && self.active == Some(TalkMode::HandsFree),
+            None => {
+                self.active.is_none()
+                    && !self.hold_draws
+                    && self.last_tap_up.is_some_and(|up| now_ms.saturating_sub(up) <= DOUBLE_TAP_GAP_MS)
+            }
+        }
     }
 
     /// Whether Space is Clipy's right now: the talk key is held on its own,
@@ -549,7 +616,8 @@ impl TalkTracker {
                     .last_tap_up
                     .take()
                     .is_some_and(|up| now_ms.saturating_sub(up) <= DOUBLE_TAP_GAP_MS);
-                if self.active.is_none() && double && !self.chorded {
+                self.second_tap = double && self.hold_draws;
+                if self.active.is_none() && double && !self.hold_draws && !self.chorded {
                     self.active = Some(TalkMode::HandsFree);
                     self.swallow = true;
                     return Some(TalkAction::Start(TalkMode::HandsFree));
@@ -593,6 +661,7 @@ impl TalkTracker {
                     }
                 }
                 if self.active.is_none()
+                    && !self.hold_draws
                     && !self.chorded
                     && !self.swallow
                     && now_ms.saturating_sub(since) >= HOLD_START_MS
@@ -627,7 +696,7 @@ impl TalkTracker {
                     if tapped_on.is_some_and(|on| since.saturating_sub(on) <= DOUBLE_TAP_GAP_MS) {
                         return None;
                     }
-                    if !chorded && (self.stop_on_any_press || held < SHOW_STOP_TAP_MAX_MS) {
+                    if !chorded && ((self.stop_on_any_press && !self.hold_draws) || held < SHOW_STOP_TAP_MAX_MS) {
                         self.active = None;
                         return Some(TalkAction::Stop);
                     }
@@ -635,6 +704,10 @@ impl TalkTracker {
                     return None;
                 }
                 if self.active.is_none() && !chorded && held < TAP_MAX_MS {
+                    if std::mem::take(&mut self.second_tap) {
+                        self.active = Some(TalkMode::HandsFree);
+                        return Some(TalkAction::Start(TalkMode::HandsFree));
+                    }
                     if self.tap_starts {
                         self.active = Some(TalkMode::HandsFree);
                         self.tapped_on = Some(now_ms);
@@ -658,25 +731,25 @@ fn stored_key(app: &AppHandle, store_key: &str) -> Option<TalkKey> {
         .and_then(|v| v.as_str().and_then(TalkKey::parse))
 }
 
-/// The Mac's defaults: Right Option shows, Fn dictates. An install set up when
-/// Option was the Show key or Control the Dictate key keeps it
-/// (`keep_earlier_keys`).
-pub(crate) const MAC_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::RightOption, TalkKey::Fn);
-/// Which defaults this install was settled for: nothing yet, "fn" (Dictate
-/// moved from Control) or `SETTLED_NOW` (Show moved from Option too).
+/// The Mac's defaults: either Option shows, Fn dictates. An install set up when
+/// Control was the Dictate key keeps it (`keep_earlier_keys`).
+pub(crate) const MAC_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::Option, TalkKey::Fn);
+/// Set once an install was settled for Dictate's move from Control to Fn: "fn",
+/// or "right_option" from the days Show was Right Option.
 const DEFAULTS_STORE: &str = "talk_defaults";
-const SETTLED_NOW: &str = "right_option";
-/// Windows' defaults: Right Shift shows, Right Ctrl dictates. Both are
-/// rarely pressed alone (capitals and one-handed shortcuts use the left
-/// keys, and a letter pressed with either makes the press a shortcut), they
-/// open no menu when let go (Alt does), and they leave the Windows key, and
-/// Win+H voice typing, to Windows.
-pub(crate) const WINDOWS_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::RightShift, TalkKey::RightControl);
+const SETTLED: &str = "fn";
+/// Windows' defaults: Alt+Win shows, Ctrl+Win dictates, both
+/// held down, and Space added goes hands-free. Windows does nothing with either
+/// pair alone, only with a third key, and Ctrl+Win is what people know from
+/// Wispr Flow. Until then they were Right Shift, which Windows answers with
+/// Filter Keys after 8 seconds (`filter_keys.rs`), and Right Ctrl, which many
+/// laptops do not have.
+pub(crate) const WINDOWS_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::AltWin, TalkKey::ControlWin);
 
-/// Linux's keys: the Windows pair, for the same reasons (Alt opens menus
-/// when let go, Super opens the desktop's overview). They apply only once
+/// Linux's keys: two that are rarely pressed alone and open no menu when let go
+/// (Alt opens menus, Super the desktop's overview). They apply only once
 /// the user has turned talk on (`linux_keys`).
-pub(crate) const LINUX_DEFAULT_KEYS: (TalkKey, TalkKey) = WINDOWS_DEFAULT_KEYS;
+pub(crate) const LINUX_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::RightShift, TalkKey::RightControl);
 
 #[cfg(target_os = "windows")]
 const DEFAULT_KEYS: (TalkKey, TalkKey) = WINDOWS_DEFAULT_KEYS;
@@ -710,7 +783,7 @@ pub(crate) fn resolve_keys_from(
 /// Windows: a key Windows cannot use (a Mac key name in settings copied
 /// over) reads as that kind's default.
 pub(crate) fn windows_keys(show: Option<TalkKey>, dictate: Option<TalkKey>) -> (TalkKey, TalkKey) {
-    let allowed = |key: Option<TalkKey>| key.filter(|key| pc_key(*key));
+    let allowed = |key: Option<TalkKey>| key.filter(|key| pc_key(*key) || win_pair(*key));
     resolve_keys_from(allowed(show), allowed(dictate), WINDOWS_DEFAULT_KEYS)
 }
 
@@ -721,6 +794,71 @@ pub(crate) fn linux_keys(show: Option<TalkKey>, dictate: Option<TalkKey>) -> (Ta
     let chosen =
         |key: Option<TalkKey>| Some(key.filter(|key| pc_key(*key)).unwrap_or(TalkKey::Off));
     resolve_keys_from(chosen(show), chosen(dictate), LINUX_DEFAULT_KEYS)
+}
+
+/// Whether a take of `kind` may begin while a recording is in `phase`: only a
+/// dictation. A Show take is a recording of its own, and Do works on the
+/// screen being recorded.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn dictates_beside(kind: TalkKind, phase: crate::types::RecordingPhase) -> bool {
+    use crate::types::RecordingPhase;
+    kind == TalkKind::Dictate && matches!(phase, RecordingPhase::Recording | RecordingPhase::Paused)
+}
+
+/// Control on either side as the dictate key, while a recording runs beside:
+/// held it draws a Flare, as in every recording, so only pressing it twice
+/// dictates. Not left against right: many laptops have one Control key.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+fn taps_only(key: TalkKey, beside: bool) -> bool {
+    beside && key == TalkKey::Control
+}
+
+/// Whether Right Ctrl is the dictate key of a recording that runs now
+/// (`beside`), so it draws no Flare. `ready`: a dictation has something to
+/// turn the words into text. Without it Right Ctrl keeps drawing.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+fn right_ctrl_is_talks(dictate: TalkKey, beside: bool, ready: bool) -> bool {
+    beside && ready && dictate == TalkKey::RightControl
+}
+
+/// Whether Flare is off for this take: the key held to dictate must not draw.
+/// Beside a recording it draws on, because there Right Ctrl is kept from it
+/// (`right_ctrl_dictates`), Control on its own is not held to dictate
+/// (`taps_only`), and Ctrl+Win draws nothing. A combination may hold Control.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+fn flare_off(kind: TalkKind, beside: bool, dictate: TalkKey) -> bool {
+    kind.voice_only() && !(beside && !matches!(dictate, TalkKey::Combo(_)))
+}
+
+/// Whether a recording ends the running dictation. `beside` says the
+/// dictation began during one: that one never ends it, and once it is over
+/// the next one does.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+fn recording_interrupts(beside: &mut bool, phase: crate::types::RecordingPhase) -> bool {
+    let idle = phase == crate::types::RecordingPhase::Idle;
+    *beside &= !idle;
+    !idle && !*beside
+}
+
+/// `right_ctrl_is_talks`, as the key watcher last saw it.
+static RIGHT_CTRL_DICTATES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True while Right Ctrl dictates during a recording: Flare and the saved
+/// key events (`cursor_track.rs`) leave it out.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(crate) fn right_ctrl_dictates() -> bool {
+    RIGHT_CTRL_DICTATES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether Ctrl+Win dictates during a recording now, as the key watcher last
+/// saw it.
+static CTRL_WIN_DICTATES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True while Ctrl+Win dictates during a recording: the saved key events leave
+/// its Ctrl out. Flare never draws with the Windows key down.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn ctrl_win_dictates() -> bool {
+    CTRL_WIN_DICTATES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The show key and the dictate key.
@@ -743,7 +881,7 @@ pub(crate) fn talk_keys(app: &AppHandle) -> (TalkKey, TalkKey) {
 /// (owner). Control+D deletes a letter and ends a shell, Control+Option+D
 /// belongs to window managers (Rectangle), VoiceOver (the Dock) and JetBrains
 /// (Debug), and Control+Command+D looks a word up. Windows and Linux have F9:
-/// Right Shift is their Show key, Ctrl+Alt+D the pen, and browsers bookmark
+/// Right Shift is Linux's Show key, Ctrl+Alt+D the pen, and browsers bookmark
 /// every tab with Ctrl+Shift+D.
 fn beta_do_key(mac: bool) -> TalkKey {
     if mac {
@@ -753,9 +891,9 @@ fn beta_do_key(mac: bool) -> TalkKey {
     }
 }
 
-/// What to store about the Do key's default when nothing is stored yet.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn do_default_met(set_up: bool) -> &'static str {
+/// What to store about a default when nothing is stored yet.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn default_met(set_up: bool) -> &'static str {
     if set_up {
         "moved"
     } else {
@@ -777,11 +915,51 @@ fn note_do_default(app: &AppHandle) {
     if store.get(DO_DEFAULT_STORE).is_some() {
         return;
     }
-    let met = do_default_met(crate::onboarding::completed(app));
+    let met = default_met(crate::onboarding::completed(app));
     store.set(DO_DEFAULT_STORE, serde_json::json!(met));
     if let Err(err) = store.save() {
         tracing::warn!("the Do key's default was not noted: {err}");
     }
+}
+
+/// The same for the keys that show and dictate on Windows, which moved on
+/// 2026-12-29. A key that somebody picked is stored and stays.
+#[cfg(target_os = "windows")]
+fn note_talk_defaults(app: &AppHandle) {
+    if !crate::onboarding::PERSIST_FLAGS {
+        return;
+    }
+    let Ok(store) = app.store(crate::commands::SETTINGS_STORE) else {
+        return;
+    };
+    if store.get(TALK_DEFAULT_STORE).is_some() {
+        return;
+    }
+    let met = default_met(crate::onboarding::completed(app));
+    store.set(TALK_DEFAULT_STORE, serde_json::json!(met));
+    if let Err(err) = store.save() {
+        tracing::warn!("the default talk keys were not noted: {err}");
+    }
+}
+
+/// Did an update change the key that shows or the one that dictates? Not when
+/// this person picked both.
+fn talk_keys_moved(app: &AppHandle) -> bool {
+    let Ok(store) = app.store(crate::commands::SETTINGS_STORE) else {
+        return false;
+    };
+    cfg!(target_os = "windows")
+        && store.get(TALK_DEFAULT_STORE).is_some_and(|met| met.as_str() == Some("moved"))
+        && has_new_default(
+            (stored_key(app, KEY_STORE), stored_key(app, DICTATE_KEY_STORE)),
+            talk_keys(app),
+        )
+}
+
+/// Whether one of the keys that listen is a Windows default nobody picked.
+fn has_new_default(picked: (Option<TalkKey>, Option<TalkKey>), listening: (TalkKey, TalkKey)) -> bool {
+    (picked.0.is_none() && listening.0 == WINDOWS_DEFAULT_KEYS.0)
+        || (picked.1.is_none() && listening.1 == WINDOWS_DEFAULT_KEYS.1)
 }
 
 /// Did an update change the Do key this person has? Not when they picked one,
@@ -811,21 +989,12 @@ pub(crate) fn resolve_do_key(
         .unwrap_or(TalkKey::Off)
 }
 
-/// What to store as the Show and the Dictate key when the Mac's defaults
-/// changed: the earlier default for someone who finished setup with it, so an
-/// update never changes the key they hold. A new install, and a key already
-/// chosen, stay as they are.
+/// What to store as the Dictate key now that its default is Fn: Control for
+/// someone who finished setup with it, so an update never changes the key they
+/// hold. A new install, and a key already chosen, stay as they are.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn earlier_keys(
-    settled: Option<&str>,
-    set_up: bool,
-    show_chosen: bool,
-    dictate_chosen: bool,
-) -> (Option<TalkKey>, Option<TalkKey>) {
-    (
-        (settled != Some(SETTLED_NOW) && set_up && !show_chosen).then_some(TalkKey::Option),
-        (settled.is_none() && set_up && !dictate_chosen).then_some(TalkKey::Control),
-    )
+fn earlier_dictate_key(settled: bool, set_up: bool, chosen: bool) -> Option<TalkKey> {
+    (!settled && set_up && !chosen).then_some(TalkKey::Control)
 }
 
 #[cfg(target_os = "macos")]
@@ -838,22 +1007,14 @@ fn keep_earlier_keys(app: &AppHandle) {
     let Ok(store) = app.store(crate::commands::SETTINGS_STORE) else {
         return;
     };
-    let settled = store.get(DEFAULTS_STORE).and_then(|v| v.as_str().map(String::from));
-    if settled.as_deref() == Some(SETTLED_NOW) {
+    if store.get(DEFAULTS_STORE).is_some() {
         return;
     }
-    let (show, dictate) = earlier_keys(
-        settled.as_deref(),
-        crate::onboarding::completed(app),
-        store.get(KEY_STORE).is_some(),
-        store.get(DICTATE_KEY_STORE).is_some(),
-    );
-    for (name, key) in [(KEY_STORE, show), (DICTATE_KEY_STORE, dictate)] {
-        if let Some(key) = key {
-            store.set(name, serde_json::json!(key.as_str()));
-        }
+    let chosen = store.get(DICTATE_KEY_STORE).is_some();
+    if let Some(key) = earlier_dictate_key(false, crate::onboarding::completed(app), chosen) {
+        store.set(DICTATE_KEY_STORE, serde_json::json!(key.as_str()));
     }
-    store.set(DEFAULTS_STORE, serde_json::json!(SETTLED_NOW));
+    store.set(DEFAULTS_STORE, serde_json::json!(SETTLED));
     if let Err(err) = store.save() {
         tracing::warn!("the default talk keys were not saved: {err}");
     }
@@ -881,7 +1042,13 @@ pub(crate) fn do_key_makes_shortcuts(app: &AppHandle) -> bool {
 }
 
 fn makes_shortcuts(key: TalkKey) -> bool {
-    matches!(key, TalkKey::RightCommand | TalkKey::Combo(_))
+    matches!(key, TalkKey::RightCommand | TalkKey::Combo(_)) || win_pair(key)
+}
+
+/// Two modifiers held together, which only Windows takes: a lone Win or Alt does
+/// something there as it is let go, a pair does not (`PairMask`).
+fn win_pair(key: TalkKey) -> bool {
+    matches!(key, TalkKey::ControlWin | TalkKey::AltWin)
 }
 
 /// A saved key Windows and Linux can listen for: one of `win_allowed`, or a
@@ -893,7 +1060,8 @@ fn pc_key(key: TalkKey) -> bool {
 /// Whether Windows can use `key` on its own to talk: Ctrl, Right Ctrl, Right Shift and
 /// F1 to F20 (Off clears it). Not Alt (letting it go alone opens the
 /// focused app's menu, which would take the paste), not Fn (keyboards
-/// handle it themselves; Windows never sees it), not the Windows key.
+/// handle it themselves; Windows never sees it), not the Windows key. The pairs
+/// with the Windows key are not here (`win_pair`), because Linux reads this too.
 pub(crate) fn win_allowed(key: TalkKey) -> bool {
     matches!(
         key,
@@ -1058,7 +1226,8 @@ pub struct KeyClash {
     /// `show`, `dictate` or `do`: whose key it is.
     kind: &'static str,
     /// `app`: `app` opens with it too. `taken`: some app holds it.
-    /// `filter_keys`: held for 8 seconds, it turns on Windows' Filter Keys.
+    /// `filter_keys`: held for 8 seconds, it turns Windows' Filter Keys on or
+    /// off, and Clipy left that alone (`filter_keys.rs`).
     reason: &'static str,
     app: Option<&'static str>,
 }
@@ -1067,9 +1236,9 @@ pub struct KeyClash {
 /// tells both apps that a shared key is theirs, and never says who else has
 /// it, so they are named here. Their own help pages give the keys. Windows and
 /// Linux refuse a combination another app holds (`combo::not_ours`).
-const BACKGROUND_APPS: [(&std::ffi::CStr, &str, &[&str]); 3] = [
-    // Quick entry: Option pressed twice.
-    (c"com.anthropic.claudefordesktop", "Claude", &["option"]),
+/// Claude's Option pressed twice is not here: Clipy keeps that second tap
+/// (`claim_wanted`).
+const BACKGROUND_APPS: [(&std::ffi::CStr, &str, &[&str]); 2] = [
     (c"com.openai.chat", "ChatGPT", &["Alt+Space"]),
     // The second is its key from macOS 27 on.
     (c"com.1password.1password", "1Password", &["Meta+Shift+Space", "Meta+Alt+Backslash"]),
@@ -1114,33 +1283,24 @@ fn app_running(_: &std::ffi::CStr) -> bool {
     false
 }
 
-/// Whether holding Right Shift for 8 seconds turns on Filter Keys, which
-/// Windows does unless the user turned that shortcut off.
-#[cfg(target_os = "windows")]
+/// Whether Windows' Filter Keys shortcut answers to Right Shift held for 8
+/// seconds. Clipy turns it off while Right Shift talks (`filter_keys.rs`), so
+/// this is true for somebody who uses Filter Keys, or when Windows refused.
 fn filter_keys_on_hold() -> bool {
-    use windows::Win32::UI::Accessibility::FILTERKEYS;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETFILTERKEYS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    /// From WinUser.h; the crate has no FKF_ constants.
-    const FKF_HOTKEYACTIVE: u32 = 0x4;
-    let size = std::mem::size_of::<FILTERKEYS>() as u32;
-    let mut state = FILTERKEYS { cbSize: size, ..Default::default() };
-    // SAFETY: the system fills in the struct, whose size is given twice.
-    let read = unsafe {
-        SystemParametersInfoW(
-            SPI_GETFILTERKEYS,
-            size,
-            Some(std::ptr::from_mut(&mut state).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    read.is_ok() && state.dwFlags & FKF_HOTKEYACTIVE != 0
+    #[cfg(target_os = "windows")]
+    {
+        crate::filter_keys::shortcut_active()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn filter_keys_on_hold() -> bool {
-    false
+/// Whether Right Shift is held to talk. Do is tapped, never held that long.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn right_shift_is_held([show, dictate, _]: [TalkKey; 3]) -> bool {
+    [show, dictate].contains(&TalkKey::RightShift)
 }
 
 // Off the main thread, which registering a combination waits for.
@@ -1215,6 +1375,11 @@ pub fn set_talk_settings(
         let _ = combo::sync(&app);
         return Err(err);
     }
+    // Before Settings asks what else answers to the new keys.
+    #[cfg(target_os = "windows")]
+    if supported_here() {
+        crate::filter_keys::sync(right_shift_is_held(listening_keys(&app)));
+    }
     if pause_media == Some(true) {
         // Ask for Automation access now, not during the first take.
         crate::media_pause::request_permission();
@@ -1228,7 +1393,7 @@ pub(crate) fn forget_keys<R: tauri::Runtime>(store: &tauri_plugin_store::Store<R
         store.delete(key);
     }
     // Asked for, so `keep_earlier_keys` must not bring the old ones back.
-    store.set(DEFAULTS_STORE, serde_json::json!(SETTLED_NOW));
+    store.set(DEFAULTS_STORE, serde_json::json!(SETTLED));
 }
 
 /// Whether talk is built here: macOS, and the official Windows app. Clipy
@@ -1277,7 +1442,7 @@ fn key_allowed_here(key: TalkKey, kind: TalkKind) -> Result<(), String> {
         // The Mac never captures Right Ctrl (`captured_key`), and Command
         // leaves no way to point during a show take.
         let only_for_a_task = key == TalkKey::RightCommand && kind != TalkKind::Do;
-        return if key == TalkKey::RightControl || only_for_a_task {
+        return if key == TalkKey::RightControl || win_pair(key) || only_for_a_task {
             Err(crate::i18n::t("errors.talkKeyUnsupported"))
         } else {
             Ok(())
@@ -1285,7 +1450,7 @@ fn key_allowed_here(key: TalkKey, kind: TalkKind) -> Result<(), String> {
     }
     if cfg!(target_os = "windows") && supported_here() {
         let _ = kind;
-        return if win_allowed(key) {
+        return if win_allowed(key) || win_pair(key) {
             Ok(())
         } else {
             Err(crate::i18n::t("errors.talkKeyUnsupportedWindows"))
@@ -1480,6 +1645,18 @@ async fn whole_task(run: ModelRun) -> (Option<String>, ModelRun) {
     (words, tauri::async_runtime::spawn(async move { done }))
 }
 
+/// Whether the recording that starts now is a Show take's. Not while the last
+/// Show take is being pasted: somebody can press Record meanwhile.
+pub(crate) fn show_take_starting() -> bool {
+    #[cfg(target_os = "macos")]
+    let finishing = mac::finishing_show();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let finishing = win::finishing_show();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let finishing = false;
+    show_take_in_progress() && !finishing
+}
+
 /// Whether the running talk take is a Show take (it records the screen),
 /// not a dictation. `local::start` marks the take with it before its
 /// processing starts, so the take's transcription follows the Show choice.
@@ -1493,6 +1670,21 @@ pub(crate) fn show_take_in_progress() -> bool {
         win::session_kind() == Some(TalkKind::Show)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Whether the Windows key is down only because Alt+Win is held to show. Ctrl
+/// then points (Flare), as with every other Show key; at any other time
+/// Ctrl+Win is a shortcut.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn shows_with_win() -> bool {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        win::shows_with_win()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -1513,6 +1705,8 @@ pub fn init(app: &AppHandle) {
         note_do_default(app);
         mac::init(app);
     }
+    #[cfg(target_os = "windows")]
+    note_talk_defaults(app);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     if supported_here() {
         win::init(app);
@@ -1573,8 +1767,9 @@ pub(crate) mod tip_triggers {
     /// TalkIntro on the first launch of an install that finished setup on
     /// an earlier version.
     const LAUNCH_MS: u64 = 20_000;
-    /// DoKey: soon after a launch, before the old key is tried in vain.
-    const DO_KEY_MS: u64 = 5_000;
+    /// DoKey and TalkKeys: soon after a launch, before the old key is tried in
+    /// vain.
+    const MOVED_KEY_MS: u64 = 5_000;
     /// TalkHandsFree: after a hold at least this long, double-tap would
     /// have saved holding the key.
     const LONG_HOLD_MS: u64 = 8_000;
@@ -1666,11 +1861,19 @@ pub(crate) mod tip_triggers {
     /// install that finished setup before tips existed, about 20 s in. Once:
     /// after it shows it is seen. Skipped (and tried on the next launch)
     /// when a take or recording runs then. Somebody whose Do key an update
-    /// changed hears of that instead.
+    /// changed hears of that instead, and so does somebody on Windows whose Show
+    /// or Dictate key it changed.
     pub(crate) fn launched_after_setup(app: &AppHandle) {
+        if tips::wanted(app, TipId::TalkKeys) && super::supported_here() && super::talk_keys_moved(app) {
+            let check = app.clone();
+            tips::offer_after(app, TipId::TalkKeys, MOVED_KEY_MS, move || {
+                idle(&check) && super::talk_keys_moved(&check)
+            });
+            return;
+        }
         if tips::wanted(app, TipId::DoKey) && super::do_key_moved(app) {
             let check = app.clone();
-            tips::offer_after(app, TipId::DoKey, DO_KEY_MS, move || {
+            tips::offer_after(app, TipId::DoKey, MOVED_KEY_MS, move || {
                 idle(&check) && super::do_key_moved(&check)
             });
             return;
@@ -1983,9 +2186,9 @@ pub(crate) mod tip_triggers {
     }
 
     /// Whether "hold Control to point" fits: not when the show key is a
-    /// Control key itself (holding it to talk already is Control).
+    /// Control key itself, or has one (holding it to talk already is Control).
     pub(crate) fn point_tip_applies(show_key: TalkKey) -> bool {
-        !matches!(show_key, TalkKey::Control | TalkKey::RightControl)
+        !matches!(show_key, TalkKey::Control | TalkKey::RightControl | TalkKey::ControlWin)
     }
 
     /// Whether this reading turned a running hold into hands-free (key +
@@ -2112,6 +2315,8 @@ pub(crate) mod tip_triggers {
             assert!(point_tip_applies(TalkKey::RightShift));
             assert!(!point_tip_applies(TalkKey::Control));
             assert!(!point_tip_applies(TalkKey::RightControl));
+            assert!(!point_tip_applies(TalkKey::ControlWin));
+            assert!(point_tip_applies(TalkKey::AltWin));
         }
 
         fn reading(trigger: bool, space: bool) -> TalkKeys {
@@ -2162,6 +2367,8 @@ const LEFT_COMMAND_BIT: u64 = 0x8;
 const RIGHT_COMMAND_BIT: u64 = 0x10;
 const LEFT_OPTION_BIT: u64 = 0x20;
 const RIGHT_OPTION_BIT: u64 = 0x40;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const FN_KEY_FLAG: u64 = 0x0080_0000;
 
 /// For a modifier talk key: whether it is down, and whether another modifier
 /// is down with it, which makes the press a shortcut (Option+Shift, the
@@ -2187,13 +2394,37 @@ fn modifier_keys(key: TalkKey, flags: u64) -> Option<(bool, bool)> {
             has(COMMAND_FLAG) && has(RIGHT_COMMAND_BIT),
             has(LEFT_COMMAND_BIT | SHIFT_FLAG | OPTION_FLAG | CONTROL_FLAG),
         ),
-        // Right Ctrl is a Windows key; the Mac never captures it.
+        // Right Ctrl and the pairs are Windows keys; the Mac never captures them.
         TalkKey::Off
         | TalkKey::Fn
         | TalkKey::RightControl
+        | TalkKey::ControlWin
+        | TalkKey::AltWin
         | TalkKey::Function(_)
         | TalkKey::Combo(_) => return None,
     })
+}
+
+/// The key as a filter takes it from other apps, for a talk key that is a
+/// modifier. `None` for the rest: a combination is the system's to keep
+/// (`combo`), and an F-key does something only in the app in front.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn claimed(key: TalkKey) -> Option<crate::esc_swallow::ModifierKey> {
+    let (keycodes, flag): (&'static [i64], u64) = match key {
+        TalkKey::Option => (&[58, 61], OPTION_FLAG),
+        TalkKey::RightOption => (&[61], RIGHT_OPTION_BIT),
+        TalkKey::Control => (&[59, 62], CONTROL_FLAG),
+        TalkKey::RightShift => (&[60], RIGHT_SHIFT_BIT),
+        TalkKey::RightCommand => (&[54], RIGHT_COMMAND_BIT),
+        TalkKey::Fn => (&[63], FN_KEY_FLAG),
+        TalkKey::Off
+        | TalkKey::RightControl
+        | TalkKey::ControlWin
+        | TalkKey::AltWin
+        | TalkKey::Function(_)
+        | TalkKey::Combo(_) => return None,
+    };
+    Some(crate::esc_swallow::ModifierKey { keycodes, flag })
 }
 
 /// The talk key a single press stands for, from the flags and the keycodes
@@ -2240,6 +2471,7 @@ fn captured_key(flags: u64, fn_down: bool, keys_down: &[u16]) -> Option<Result<T
 /// What a press being captured stands for so far, given the next reading:
 /// one key, or `Err` once two were down together. Fn goes down before a
 /// function key and up after it, and the function key is the one meant.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn pressed_so_far(seen: Option<Result<TalkKey, ()>>, now: Result<TalkKey, ()>) -> Result<TalkKey, ()> {
     match (seen, now) {
         (None, now) => now,
@@ -2487,9 +2719,15 @@ async fn wait_for_words(dir: &Path, wait: Duration) -> Words {
             Some(true) => return Words::Done(crate::local::transcript_words(dir)),
             Some(false) => {
                 return crate::local::talk_live_words(dir)
+                    .or_else(|| crate::local::streamed_words(dir))
                     .map_or(Words::NotReady, |words| Words::Done(Some(words)))
             }
             None => {}
+        }
+        // Heard by Clipy cloud during the take: the final transcript is only
+        // now being uploaded, so there is nothing better to wait for.
+        if let Some(words) = crate::local::streamed_words(dir) {
+            return Words::Done(Some(words));
         }
         if started.elapsed() >= FINAL_WORDS_WAIT {
             if let Some(words) = crate::local::talk_live_words(dir) {
@@ -2696,6 +2934,13 @@ pub(crate) mod vk {
     pub const RSHIFT: u16 = 0xA1;
     pub const LCONTROL: u16 = 0xA2;
     pub const RCONTROL: u16 = 0xA3;
+    pub const LMENU: u16 = 0xA4;
+    pub const RMENU: u16 = 0xA5;
+    pub const LWIN: u16 = 0x5B;
+    pub const RWIN: u16 = 0x5C;
+    /// A code Windows gives to no key and does nothing with. Clipy presses it
+    /// itself (`PairMask`), so it never counts as a key that is down.
+    pub const NOTHING: u16 = 0xE8;
     /// Mouse buttons: left, right, middle, X1, X2 (3 is Cancel).
     pub const MOUSE: [u16; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
     /// Every keyboard key code: from Backspace to the last OEM code. Mouse
@@ -2725,6 +2970,8 @@ fn win_own_keys(key: TalkKey) -> Vec<u16> {
     match key {
         TalkKey::Control => vec![vk::CONTROL, vk::LCONTROL, vk::RCONTROL],
         TalkKey::RightControl => vec![vk::CONTROL, vk::RCONTROL],
+        TalkKey::ControlWin => vec![vk::CONTROL, vk::LCONTROL, vk::RCONTROL, vk::LWIN, vk::RWIN],
+        TalkKey::AltWin => vec![vk::MENU, vk::LMENU, vk::RMENU, vk::LWIN, vk::RWIN],
         TalkKey::RightShift => vec![vk::SHIFT, vk::RSHIFT],
         TalkKey::Function(n) if (1..=20).contains(&n) => vec![vk::F1 + u16::from(n) - 1],
         _ => Vec::new(),
@@ -2737,12 +2984,18 @@ fn win_own_keys(key: TalkKey) -> Vec<u16> {
 /// shortcut) makes the press a shortcut; for Ctrl, so does a mouse button
 /// (Ctrl-click selects, opens links). Once a take with another key is
 /// running, Ctrl is free: holding it points (Flare), as on the Mac, and
-/// must not cancel the take. Esc is reported on its own.
+/// must not cancel the take. Esc is reported on its own. A pair is down while
+/// both of its keys are, whichever went down first, and up as soon as one is let
+/// go; the paste waits for the other (`wait_for_modifiers_up`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn win_read_keys(key: TalkKey, in_take: bool, down: impl Fn(u16) -> bool) -> TalkKeys {
+    let ctrl_down = || down(vk::LCONTROL) || down(vk::RCONTROL);
+    let win_down = || down(vk::LWIN) || down(vk::RWIN);
     let trigger = match key {
-        TalkKey::Control => down(vk::LCONTROL) || down(vk::RCONTROL),
+        TalkKey::Control => ctrl_down(),
         TalkKey::RightControl => down(vk::RCONTROL),
+        TalkKey::ControlWin => ctrl_down() && win_down(),
+        TalkKey::AltWin => (down(vk::LMENU) || down(vk::RMENU)) && win_down(),
         TalkKey::RightShift => down(vk::RSHIFT),
         TalkKey::Function(n) if (1..=20).contains(&n) => down(vk::F1 + u16::from(n) - 1),
         _ => false,
@@ -2760,7 +3013,7 @@ pub(crate) fn win_read_keys(key: TalkKey, in_take: bool, down: impl Fn(u16) -> b
     let takes_space = space_hands_free(key);
     let other_key = click
         || vk::KEYS
-            .filter(|code| *code != vk::ESCAPE && !own.contains(code))
+            .filter(|code| *code != vk::ESCAPE && *code != vk::NOTHING && !own.contains(code))
             .filter(|code| !(takes_space && *code == vk::SPACE))
             .any(&down);
     TalkKeys {
@@ -2768,16 +3021,83 @@ pub(crate) fn win_read_keys(key: TalkKey, in_take: bool, down: impl Fn(u16) -> b
         other_key,
         escape: down(vk::ESCAPE),
         space: takes_space && down(vk::SPACE),
-        // Right Shift-click extends a selection: a shortcut, as on the Mac.
+        // Right Shift-click extends a selection, and Win-click is Windows'
+        // Click to Do on some PCs: shortcuts, as on the Mac.
         click: mouse && !ctrl,
     }
 }
 
-/// The talk key a single press stands for on Windows, from the codes held,
-/// for Settings → Shortcuts. `Err` names a key that cannot talk there (Alt,
-/// the Windows key, left Shift, letters) or a combination.
+/// `win_read_keys` for a dictation that began during a recording and runs.
+/// The person works on: a click (on Stop, say) and Left Ctrl held to draw
+/// must not throw the words away, nor a shortcut with Alt (`works_on`).
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn win_read_beside(key: TalkKey, chord: &mut bool, down: impl Fn(u16) -> bool) -> TalkKeys {
+    let left_draws = key == TalkKey::RightControl;
+    let keys = win_read_keys(key, true, |code| {
+        !(left_draws && code == vk::LCONTROL) && !vk::MOUSE.contains(&code) && down(code)
+    });
+    let click = keys.trigger && vk::MOUSE.iter().any(|code| down(*code));
+    // The Alt of a held Alt+Win is the talk key, not a shortcut's.
+    let alt = down(vk::MENU) && !(key == TalkKey::AltWin && keys.trigger);
+    works_on(TalkKeys { click, ..keys }, alt, chord)
+}
+
+/// A shortcut with Command (Alt off the Mac), as the recorder's own are,
+/// does not throw a dictation away during a recording. Another key still
+/// does (a slow Ctrl+C). It counts as a click, so a shortcut that holds the
+/// dictate key (Ctrl+Alt+R) is not a tap that ends a hands-free one either.
+/// `chord` lasts from that modifier going down until every key but the
+/// dictate key is up, in any order.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+fn works_on(mut keys: TalkKeys, modifier: bool, chord: &mut bool) -> TalkKeys {
+    *chord = modifier || (*chord && keys.other_key);
+    keys.click |= keys.other_key && *chord;
+    keys.other_key &= !*chord;
+    keys
+}
+
+/// When to press [`vk::NOTHING`]: once as each pair in `keys` goes down on its
+/// own. Windows opens Start when the Windows key is let go, and an app its menu
+/// when Alt is, unless another key went down in between. The third key of a
+/// shortcut is such a key, so with one nothing is pressed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PairMask([bool; 3]);
+
+impl PairMask {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn due(&mut self, keys: [TalkKey; 3], down: impl Fn(u16) -> bool) -> bool {
+        let mut due = false;
+        for (key, was) in keys.into_iter().zip(&mut self.0) {
+            let now = win_pair(key) && {
+                let read = win_read_keys(key, false, &down);
+                read.trigger && !read.other_key
+            };
+            due |= now && !*was;
+            *was = now;
+        }
+        due
+    }
+}
+
+/// The talk key a press stands for on Windows, from every code that was down
+/// during it, for Settings → Shortcuts: one key, or a pair (`win_pair`). `Err`
+/// names a key that cannot talk there (Alt or the Windows key on its own, left
+/// Shift, letters) or another combination.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn win_captured_key(held: &[u16]) -> Option<Result<TalkKey, ()>> {
+    let is = |codes: [u16; 2]| held.iter().any(|code| codes.contains(code));
+    let (ctrl, alt, win) = (
+        is([vk::LCONTROL, vk::RCONTROL]),
+        is([vk::LMENU, vk::RMENU]),
+        is([vk::LWIN, vk::RWIN]),
+    );
+    for (key, both) in [(TalkKey::ControlWin, ctrl && win), (TalkKey::AltWin, alt && win)] {
+        let own = win_own_keys(key);
+        if both && held.iter().all(|code| own.contains(code)) {
+            return Some(Ok(key));
+        }
+    }
     let keys: Vec<Result<TalkKey, ()>> = held
         .iter()
         // Windows reports the generic code beside the sided one.
@@ -2805,7 +3125,7 @@ pub(crate) fn win_captured_key(held: &[u16]) -> Option<Result<TalkKey, ()>> {
 /// once per connection.
 #[cfg(target_os = "linux")]
 mod x11_keys {
-    use super::vk;
+    use super::vk::{self, LMENU, LWIN, RMENU, RWIN};
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
@@ -2820,10 +3140,6 @@ mod x11_keys {
     /// Any key that is not one of those below: the readers only ask whether
     /// some other key is down, never which.
     const OTHER: u16 = 0x41;
-    const LMENU: u16 = 0xA4;
-    const RMENU: u16 = 0xA5;
-    const LWIN: u16 = 0x5B;
-    const RWIN: u16 = 0x5C;
     /// The pointer's button bits (`KeyButMask`): left, middle, right, and
     /// the Windows codes for them.
     const BUTTONS: [(u16, u16); 3] = [(1 << 8, 0x01), (1 << 9, 0x04), (1 << 10, 0x02)];
@@ -3199,6 +3515,10 @@ mod mac {
         /// against where the user was when they let go.
         released_in: Option<Option<PasteTarget>>,
         started: Instant,
+        /// A dictation that began during a recording (`dictates_beside`), and
+        /// whether that recording still runs.
+        began_beside: bool,
+        beside: bool,
         /// Stop or Esc arrived while the capture was still starting.
         pending: Option<End>,
         /// Esc is Clipy's while the take lives: the app in front never sees
@@ -3222,6 +3542,14 @@ mod mac {
 
     pub(super) fn session_kind() -> Option<TalkKind> {
         SESSION.lock().as_ref().map(|s| s.kind)
+    }
+
+    /// A Show take has stopped and its words are about to be pasted.
+    pub(super) fn finishing_show() -> bool {
+        SESSION
+            .lock()
+            .as_ref()
+            .is_some_and(|s| s.kind == TalkKind::Show && s.phase == Phase::Finishing)
     }
 
     /// The take runs and nothing has asked it to end yet (`talk::take_live`).
@@ -3303,7 +3631,9 @@ mod mac {
         unsafe { CGEventSourceFlagsState(0) }
     }
 
-    fn read_keys(key: TalkKey, in_take: bool) -> TalkKeys {
+    /// `taken`: a filter of Clipy's holds the key (`keep_claim`), which the key
+    /// state may not show.
+    fn read_keys(key: TalkKey, in_take: bool, taken: bool) -> TalkKeys {
         let flags = flags();
         let (trigger, chord) = match key {
             TalkKey::Off | TalkKey::Combo(_) => (false, false),
@@ -3311,6 +3641,7 @@ mod mac {
             TalkKey::Function(_) => (key.keycode().is_some_and(down), false),
             modifier => modifier_keys(modifier, flags).unwrap_or((false, false)),
         };
+        let trigger = trigger || taken;
         if !trigger && !in_take {
             return TalkKeys::default();
         }
@@ -3398,14 +3729,40 @@ mod mac {
         CAPTURE_CANCEL.store(true, Ordering::SeqCst);
     }
 
+    /// A recording runs that a dictation may begin beside.
+    fn recording_beside(app: &AppHandle) -> bool {
+        session_kind() != Some(TalkKind::Show)
+            && super::dictates_beside(TalkKind::Dictate, app.state::<RecordingController>().dto().phase)
+    }
+
+    /// The running take is a dictation that began during a recording.
+    fn began_beside() -> bool {
+        SESSION.lock().as_ref().is_some_and(|s| s.began_beside)
+    }
+
+    /// Something can turn a dictation's words into text during a recording:
+    /// Apple Speech unless the recording has it, a downloaded model, or the
+    /// cloud.
+    fn can_dictate(app: &AppHandle) -> bool {
+        !crate::local::live_stt::is_active()
+            || crate::transcription_models::chosen_model(app).is_some()
+            || crate::local::cloud_dictation_ready(app)
+    }
+
     fn run(app: AppHandle) {
         let clock = Instant::now();
+        // A recording runs beside (`recording_beside`).
+        let mut beside = false;
+        let mut chord = false;
         // One tracker per kind of take, in `listening_keys`' order.
         let kinds = [TalkKind::Show, TalkKind::Dictate, TalkKind::Do];
         let mut trackers = kinds.map(TalkTracker::for_kind);
         let mut keys = [TalkKey::Off; 3];
         let mut key_read_at: Option<Instant> = None;
         let mut spaces: [Option<crate::esc_swallow::EscSwallow>; 3] = [None, None, None];
+        let mut claims: [Option<Claim>; 3] = [None, None, None];
+        // A Show take asked for while the last one is being pasted.
+        let mut next_show: Option<TalkMode> = None;
         loop {
             // The settings change rarely; read them once a second.
             if key_read_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
@@ -3417,6 +3774,9 @@ mod mac {
                 crate::do_mode::off();
                 trackers = kinds.map(TalkTracker::for_kind);
                 spaces = [None, None, None];
+                claims = [None, None, None];
+                next_show = None;
+                beside = false;
                 std::thread::sleep(POLL_OFF);
                 continue;
             }
@@ -3424,6 +3784,12 @@ mod mac {
 
             drop_words_on_escape();
             let running = session_kind();
+            let was_beside = std::mem::replace(&mut beside, recording_beside(&app));
+            // Control held to draw as the recording ends must not start a
+            // dictation.
+            if beside != was_beside && running.is_none() {
+                trackers[1].hold_off();
+            }
             for i in 0..kinds.len() {
                 let kind = kinds[i];
                 // While a take runs, only its own key acts; the other is
@@ -3436,7 +3802,18 @@ mod mac {
                         trackers[i].hold_off();
                     }
                     spaces[i] = None;
+                    // Fn's own action would still run during the other take.
+                    keep_claim(&mut claims[i], keys[i], keys[i] == TalkKey::Fn);
                     continue;
+                }
+                if kind == TalkKind::Show && session_kind().is_none() {
+                    if let Some(mode) = next_show.take() {
+                        if trackers[i].active().is_some() && try_begin(&app, kind) {
+                            tracing::info!(?mode, "show take starting after the last one's paste");
+                            super::tip_triggers::take_started(&app, kind, mode, keys[0]);
+                            break;
+                        }
+                    }
                 }
                 reconcile(&app, &mut trackers[i]);
                 if kind == TalkKind::Do && keys[i] == TalkKey::Off {
@@ -3449,9 +3826,12 @@ mod mac {
                 let now_ms = clock.elapsed().as_millis() as u64;
                 let mut read = match keys[i] {
                     TalkKey::Combo(_) => combo::read(i, in_take && down(KVK_ESCAPE)),
-                    key => read_keys(key, in_take),
+                    key => read_keys(key, in_take, claims[i].as_ref().is_some_and(|claim| claim.filter.held())),
                 };
                 read.other_key |= combo::others_down(i);
+                if in_take && began_beside() {
+                    read = super::works_on(read, flags() & COMMAND_FLAG != 0, &mut chord);
+                }
                 // Fetch ScreenCaptureKit's content list while the Show key
                 // is down, so the take that may follow starts warm.
                 if kind == TalkKind::Show && read.trigger && !in_take {
@@ -3460,6 +3840,9 @@ mod mac {
                 read.escape |= in_take && swallowed_escape();
                 // A Space the filter took may not show in the key state.
                 read.space |= space_hands_free(keys[i]) && spaces[i].as_ref().is_some_and(|f| f.pressed());
+                if kind == TalkKind::Dictate {
+                    trackers[i].set_hold_draws(super::taps_only(keys[i], beside));
+                }
                 let mode = trackers[i].active();
                 let action = trackers[i].update(read, now_ms);
                 if in_take && super::tip_triggers::became_hands_free(mode, trackers[i].active(), action) {
@@ -3475,10 +3858,24 @@ mod mac {
                 if let Some(reason) = action.and_then(|a| super::StopReason::of_key(a, mode, read.escape)) {
                     note_reason(reason);
                 }
+                // A press it took is Clipy's until the key is let go.
+                let taken = claims[i].as_ref().is_some_and(|claim| claim.filter.held());
+                keep_claim(
+                    &mut claims[i],
+                    keys[i],
+                    keys[i] == TalkKey::Fn || taken || trackers[i].claim_wanted(now_ms),
+                );
                 keep_space_filter(
                     &mut spaces[i],
                     space_hands_free(keys[i]) && read.trigger && trackers[i].space_wanted(),
                 );
+                if kind == TalkKind::Show && next_show.is_some() {
+                    // Let go, tapped again or Esc before it could start.
+                    if matches!(action, Some(TalkAction::Stop | TalkAction::Cancel)) {
+                        next_show = None;
+                    }
+                    continue;
+                }
                 match action {
                     // During a task: the tap ends Do mode, not the task.
                     // Held, it listens to what the person has to say to it.
@@ -3499,10 +3896,15 @@ mod mac {
                         } else {
                             crate::do_mode::off();
                         }
+                        if kind == TalkKind::Show && finishing_show() {
+                            next_show = Some(mode);
+                            continue;
+                        }
                         if !try_begin(&app, kind) {
                             crate::do_mode::off();
                             trackers[i].clear_active();
                         } else {
+                            chord = false;
                             tracing::info!(?mode, ?kind, "talk take starting");
                             super::tip_triggers::take_started(&app, kind, mode, keys[0]);
                             for (other, tracker) in trackers.iter_mut().enumerate() {
@@ -3583,6 +3985,38 @@ mod mac {
         true
     }
 
+    /// A talk key kept from every other app.
+    struct Claim {
+        key: TalkKey,
+        filter: crate::esc_swallow::EscSwallow,
+        since: Instant,
+    }
+
+    /// Keeps a talk key Clipy's own while `wanted` (`TalkTracker::claim_wanted`),
+    /// so an app that listens for the same key does nothing. Fn is wanted for
+    /// as long as it is a talk key, since macOS acts on one press of it.
+    fn keep_claim(claim: &mut Option<Claim>, key: TalkKey, wanted: bool) {
+        /// A filter that could not be set up (no Accessibility yet) is tried
+        /// again after this long.
+        const RETRY: Duration = Duration::from_secs(60);
+        let stale = claim
+            .as_ref()
+            .is_some_and(|c| c.key != key || (!c.filter.installed() && c.since.elapsed() >= RETRY));
+        if !wanted || stale {
+            *claim = None;
+        }
+        if wanted && claim.is_none() {
+            *claim = super::claimed(key).map(|modifier| Claim {
+                key,
+                filter: crate::esc_swallow::EscSwallow::start_key(
+                    "talk key",
+                    crate::esc_swallow::SwallowKey::Modifier(modifier),
+                ),
+                since: Instant::now(),
+            });
+        }
+    }
+
     /// Keeps Space Clipy's while this talk key is held on its own
     /// (`esc_swallow.rs`), so talk key + Space reaches only Clipy; any other
     /// time the filter is gone and Space is the app's.
@@ -3635,7 +4069,8 @@ mod mac {
                         // A recording (a person's or an agent's) takes the
                         // microphone's words over; the dictation ends with
                         // nothing pasted rather than fight it.
-                        if app.state::<RecordingController>().dto().phase != RecordingPhase::Idle {
+                        let phase = app.state::<RecordingController>().dto().phase;
+                        if super::recording_interrupts(&mut session.beside, phase) {
                             interrupted = true;
                         } else {
                             match limit_step(session.started.elapsed(), session.warned) {
@@ -3682,13 +4117,22 @@ mod mac {
                 return false;
             }
         }
+        // Said now too: a recording that Apple Speech writes down holds its
+        // one live session, so a dictation needs another source of words.
+        if kind == TalkKind::Dictate && recording_beside(app) && !can_dictate(app) {
+            notify(app, &crate::i18n::t("notifications.dictateNeedsModelRecording"));
+            return false;
+        }
+        let beside;
         {
             let mut guard = SESSION.lock();
             if guard.is_some() {
                 return false;
             }
             let recording = app.state::<RecordingController>();
-            if recording.dto().phase != RecordingPhase::Idle {
+            let phase = recording.dto().phase;
+            beside = phase != RecordingPhase::Idle;
+            if beside && !super::dictates_beside(kind, phase) {
                 return false;
             }
             // An update install holds this gate from its busy check through
@@ -3699,9 +4143,10 @@ mod mac {
             let Ok(_restart_gate) = recording.start_restart_gate().try_lock() else {
                 return false;
             };
-            // Dictation is started by holding Control, which would otherwise
-            // paint Flare over the screen for the whole take.
-            crate::commands::FLARE_SUPPRESSED.store(kind.voice_only(), Ordering::SeqCst);
+            // Dictation can be started by holding Control, which would
+            // otherwise paint Flare over the screen for the whole take.
+            let suppressed = super::flare_off(kind, beside, super::talk_keys(app).1);
+            crate::commands::FLARE_SUPPRESSED.store(suppressed, Ordering::SeqCst);
             let target = crate::clipboard_history::frontmost_target();
             // The window it started in, so the paste returns there even
             // after the user clicked elsewhere to show something.
@@ -3717,6 +4162,8 @@ mod mac {
                 target,
                 released_in: None,
                 started: Instant::now(),
+                began_beside: beside,
+                beside,
                 pending: None,
                 esc: crate::esc_swallow::EscSwallow::start("talk take"),
                 warned: false,
@@ -3728,10 +4175,12 @@ mod mac {
         // First, before the microphone opens, so the key press is answered
         // at once and the chime is not in the take.
         // Not again for each task of Do mode: the companion shows it listens.
-        if crate::do_mode::take_begins(kind == TalkKind::Do) {
+        // Nor during a recording, which would keep the sound; the pill shows it
+        // listens. What plays then may be what is recorded, so it plays on.
+        if crate::do_mode::take_begins(kind == TalkKind::Do) && !beside {
             cue(app, crate::sound_cue::Cue::Start);
         }
-        if pause_media(app) {
+        if pause_media(app) && !beside {
             crate::media_pause::pause_for_take();
         }
         if kind == TalkKind::Dictate {
@@ -4026,7 +4475,9 @@ mod mac {
                 how == End::Stop,
                 how == End::Interrupted,
                 !already_stopped && session.started.elapsed() < MIN_TAKE,
-            );
+            )
+            // The recording would keep the sound.
+            .filter(|_| !session.beside);
             let ending = match session.kind {
                 TalkKind::Show => session
                     .recording_id
@@ -4111,6 +4562,7 @@ mod mac {
         };
         let accidental = !already_stopped && started.elapsed() < MIN_TAKE;
         if how != End::Stop || accidental {
+            crate::local::stop_streaming_show();
             if ours() {
                 if let Err(err) = rec.stop(app).await {
                     tracing::warn!("talk take could not be stopped for discard: {err:#}");
@@ -4131,10 +4583,36 @@ mod mac {
                 return;
             }
         } else if ours() {
-            let stopped = rec.stop(app).await;
-            // Resume as soon as the microphone is off, not after the paste,
-            // which can wait seconds for words.
-            crate::media_pause::resume_after_take();
+            let released = Instant::now();
+            // On its own task: the words are pasted while the video is saved.
+            let stopping = app.clone();
+            let mut stop = tauri::async_runtime::spawn(async move {
+                let stopped = stopping.state::<RecordingController>().stop(&stopping).await;
+                // Resume as soon as the microphone is off, not after the
+                // paste, which can wait seconds for words.
+                crate::media_pause::resume_after_take();
+                stopped
+            });
+            let mut stopped = None;
+            let mut pasted = false;
+            if !crate::talk_practice::running() {
+                tokio::select! {
+                    words = streamed(dir) => {
+                        if let Err(err) = crate::local::write_preparing_arec(dir, started.elapsed().as_millis() as u64) {
+                            tracing::warn!("show take pasted before its AREC was written: {err:#}");
+                        }
+                        deliver(app, TalkKind::Show, Some(&words), &arec_of(dir), target, released_in).await;
+                        tracing::info!(release_to_paste_ms = released.elapsed().as_millis() as u64, "show take pasted while its video is saved");
+                        pasted = true;
+                    }
+                    result = &mut stop => stopped = Some(result),
+                }
+            }
+            let stopped = match stopped {
+                Some(result) => result,
+                None => stop.await,
+            };
+            let stopped = stopped.map_err(anyhow::Error::from).and_then(|stopped| stopped.map_err(anyhow::Error::from));
             if let Err(err) = stopped {
                 tracing::warn!("talk take did not stop cleanly: {err:#}");
                 let reason = crate::i18n::t("notifications.talkStopFailed");
@@ -4143,9 +4621,24 @@ mod mac {
                 }
                 return;
             }
+            if pasted {
+                return;
+            }
         }
         crate::media_pause::resume_after_take();
-        let words = match wait_for_words(dir, WORDS_WAIT).await {
+        let mut words = if crate::local::show_words_come_after_stop(app) {
+            // Streamed words are normally there by now.
+            wait_for_words(dir, FINAL_WORDS_WAIT).await
+        } else {
+            wait_for_words(dir, WORDS_WAIT).await
+        };
+        if words == Words::NotReady && crate::local::show_words_come_after_stop(app) {
+            crate::dictation::pill::show(app);
+            crate::dictation::pill::working(app);
+            words = wait_for_words(dir, CLOUD_WORDS_WAIT).await;
+            crate::dictation::pill::hide(app);
+        }
+        let words = match words {
             Words::Done(words) => words,
             Words::NotReady if super::practice_too_early(app) => {
                 return super::discard_practice(app, dir).await;
@@ -4157,6 +4650,17 @@ mod mac {
             return super::discard_practice(app, dir).await;
         }
         deliver(app, TalkKind::Show, words.as_deref(), &arec_of(dir), target, released_in).await;
+    }
+
+    /// The words Clipy cloud heard during the take in `dir`, once they are
+    /// there. Never ends when it heard none.
+    async fn streamed(dir: &Path) -> String {
+        loop {
+            if let Some(words) = crate::local::streamed_words(dir) {
+                return words;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// A dictation from the key's release to the paste: stop the
@@ -4515,6 +5019,10 @@ mod win {
         target: Option<PasteTarget>,
         released_in: Option<Option<PasteTarget>>,
         started: Instant,
+        /// A dictation that began during a recording (`dictates_beside`), and
+        /// whether that recording still runs.
+        began_beside: bool,
+        beside: bool,
         pending: Option<End>,
         /// Esc is Clipy's while the take lives: the app in front never sees
         /// it (`esc_swallow.rs`). Removed with the session, after the paste
@@ -4533,6 +5041,14 @@ mod win {
 
     pub(super) fn session_active() -> bool {
         SESSION.lock().is_some()
+    }
+
+    /// A Show take has stopped and its words are about to be pasted.
+    pub(super) fn finishing_show() -> bool {
+        SESSION
+            .lock()
+            .as_ref()
+            .is_some_and(|s| s.kind == TalkKind::Show && s.phase == Phase::Finishing)
     }
 
     pub(super) fn session_kind() -> Option<TalkKind> {
@@ -4604,11 +5120,43 @@ mod win {
         unsafe { (GetAsyncKeyState(i32::from(code)) as u16) & 0x8000 != 0 }
     }
 
+    /// Presses and lets go of the key that does nothing (`PairMask`).
+    #[cfg(target_os = "windows")]
+    fn press_nothing() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+        let key = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk::NOTHING), dwFlags: flags, ..Default::default() },
+            },
+        };
+        let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+        // SAFETY: the array outlives the call and the size is the struct's.
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+        if sent != inputs.len() {
+            tracing::debug!("Windows took no key to keep Start closed");
+        }
+    }
+
+    /// Linux has no pair among its talk keys.
+    #[cfg(target_os = "linux")]
+    fn press_nothing() {}
+
+    /// The Show key is Alt+Win (`shows_with_win`).
+    static SHOW_IS_ALT_WIN: AtomicBool = AtomicBool::new(false);
+
+    /// A Show take runs that Alt+Win holds.
+    pub(super) fn shows_with_win() -> bool {
+        SHOW_IS_ALT_WIN.load(Ordering::SeqCst) && session_kind() == Some(TalkKind::Show)
+    }
+
     pub(super) static CAPTURING: AtomicBool = AtomicBool::new(false);
     static CAPTURE_CANCEL: AtomicBool = AtomicBool::new(false);
 
-    /// Waits for one key to be pressed and released on its own, and returns
-    /// it. `Ok(None)`: Esc, a cancel, or nothing within 15 seconds.
+    /// Waits for one key, or a pair, to be pressed and released on its own, and
+    /// returns it. `Ok(None)`: Esc, a cancel, or nothing within 15 seconds.
     // `vk::KEYS.any` walks a fresh copy of the range each time, as meant.
     #[allow(const_item_mutation)]
     pub(super) fn capture_key() -> Result<Option<TalkKey>, String> {
@@ -4623,7 +5171,10 @@ mod win {
                 }
                 std::thread::sleep(POLL);
             }
-            let mut seen: Option<Result<TalkKey, ()>> = None;
+            // Every key of this press: the two of a pair rarely go down or up
+            // together.
+            let mut pressed: Vec<u16> = Vec::new();
+            let mut mask = PairMask::default();
             loop {
                 if CAPTURE_CANCEL.load(Ordering::SeqCst) || Instant::now() > deadline {
                     return Ok(None);
@@ -4631,15 +5182,21 @@ mod win {
                 if down(vk::ESCAPE) {
                     return Ok(None);
                 }
-                let held: Vec<u16> = vk::KEYS.filter(|code| down(*code)).collect();
-                match win_captured_key(&held) {
-                    Some(now) => {
-                        seen = Some(pressed_so_far(seen, now));
+                // Start would open over Settings, which ends the capture.
+                if mask.due([TalkKey::ControlWin, TalkKey::AltWin, TalkKey::Off], down) {
+                    press_nothing();
+                }
+                let before = pressed.len();
+                let mut any = false;
+                for code in vk::KEYS.filter(|code| *code != vk::NOTHING && down(*code)) {
+                    any = true;
+                    if !pressed[..before].contains(&code) {
+                        pressed.push(code);
                     }
-                    None => {
-                        if let Some(pressed) = seen {
-                            return pressed.map(Some).map_err(|()| unsupported_key_message());
-                        }
+                }
+                if !any {
+                    if let Some(key) = win_captured_key(&pressed) {
+                        return key.map(Some).map_err(|()| unsupported_key_message());
                     }
                 }
                 std::thread::sleep(POLL);
@@ -4653,28 +5210,60 @@ mod win {
         CAPTURE_CANCEL.store(true, Ordering::SeqCst);
     }
 
+    /// A recording runs that a dictation may begin beside.
+    fn recording_beside(app: &AppHandle) -> bool {
+        session_kind() != Some(TalkKind::Show)
+            && super::dictates_beside(TalkKind::Dictate, app.state::<RecordingController>().dto().phase)
+    }
+
+    /// The running take is a dictation that began during a recording.
+    fn began_beside() -> bool {
+        SESSION.lock().as_ref().is_some_and(|s| s.began_beside)
+    }
+
+    /// Something can turn a dictation's words into text.
+    fn can_dictate(app: &AppHandle) -> bool {
+        dictate_model(app).is_some() || crate::local::cloud_dictation_ready(app)
+    }
+
     fn run(app: AppHandle) {
         let clock = Instant::now();
+        // A recording runs beside (`recording_beside`), and whether a
+        // dictation works: read as it begins, then at each dictation.
+        let mut beside = false;
+        let mut ready = false;
+        let mut chord = false;
         // One tracker per kind of take, in `listening_keys`' order.
         let kinds = [TalkKind::Show, TalkKind::Dictate, TalkKind::Do];
         let mut trackers = kinds.map(TalkTracker::for_kind);
         let mut keys = [TalkKey::Off; 3];
         let mut key_read_at: Option<Instant> = None;
         let mut spaces: [Option<crate::esc_swallow::EscSwallow>; 3] = [None, None, None];
+        let mut mask = PairMask::default();
         loop {
             if key_read_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 keys = listening_keys(&app);
+                SHOW_IS_ALT_WIN.store(keys[0] == TalkKey::AltWin, Ordering::SeqCst);
                 key_read_at = Some(Instant::now());
+                #[cfg(target_os = "windows")]
+                crate::filter_keys::sync(super::right_shift_is_held(keys));
             }
             let all_off = keys.iter().all(|k| *k == TalkKey::Off);
             if (all_off || CAPTURING.load(Ordering::SeqCst)) && !session_active() {
                 crate::do_mode::off();
                 trackers = kinds.map(TalkTracker::for_kind);
                 spaces = [None, None, None];
+                beside = false;
+                RIGHT_CTRL_DICTATES.store(false, Ordering::SeqCst);
+                CTRL_WIN_DICTATES.store(false, Ordering::SeqCst);
                 std::thread::sleep(POLL_OFF);
                 continue;
             }
             std::thread::sleep(POLL);
+            // Whatever the press will mean, also while words are pasted.
+            if mask.due(keys, down) {
+                press_nothing();
+            }
             // While the words are pasted, the keys are not read: the paste
             // itself presses Ctrl, which must not look like a tap of a Ctrl
             // talk key. A key still held then is ignored until let go.
@@ -4687,6 +5276,26 @@ mod win {
                 continue;
             }
             let running = session_kind();
+            let was_beside = std::mem::replace(&mut beside, recording_beside(&app));
+            if beside != was_beside {
+                ready = beside && can_dictate(&app);
+                // Ctrl held to draw as the recording ends must not start a
+                // dictation.
+                if running.is_none() {
+                    trackers[1].hold_off();
+                }
+            }
+            // Still while the recording stops: a held Right Ctrl would draw
+            // over its last frames.
+            let dictating = began_beside();
+            RIGHT_CTRL_DICTATES.store(
+                super::right_ctrl_is_talks(keys[1], beside || dictating, ready || dictating),
+                Ordering::SeqCst,
+            );
+            CTRL_WIN_DICTATES.store(
+                keys[1] == TalkKey::ControlWin && (beside || dictating),
+                Ordering::SeqCst,
+            );
             for i in 0..kinds.len() {
                 let kind = kinds[i];
                 // While a take runs, only its own key acts; the other is
@@ -4712,12 +5321,16 @@ mod win {
                 let now_ms = clock.elapsed().as_millis() as u64;
                 let mut read = match keys[i] {
                     TalkKey::Combo(_) => combo::read(i, in_take && down(vk::ESCAPE)),
+                    key if in_take && began_beside() => super::win_read_beside(key, &mut chord, down),
                     key => win_read_keys(key, in_take, down),
                 };
                 read.other_key |= combo::others_down(i);
                 // A swallowed Esc or Space never reaches `GetAsyncKeyState`.
                 read.escape |= in_take && swallowed_escape();
                 read.space |= space_hands_free(keys[i]) && spaces[i].as_ref().is_some_and(|f| f.pressed());
+                if kind == TalkKind::Dictate {
+                    trackers[i].set_hold_draws(super::taps_only(keys[i], beside));
+                }
                 let mode = trackers[i].active();
                 let action = trackers[i].update(read, now_ms);
                 if in_take && super::tip_triggers::became_hands_free(mode, trackers[i].active(), action) {
@@ -4757,7 +5370,12 @@ mod win {
                         } else {
                             crate::do_mode::off();
                         }
-                        if try_begin(&app, kind) {
+                        let begun = try_begin(&app, kind);
+                        if beside && kind == TalkKind::Dictate {
+                            ready = begun || can_dictate(&app);
+                            chord = false;
+                        }
+                        if begun {
                             tracing::info!(?mode, ?kind, "talk take starting");
                             super::tip_triggers::take_started(&app, kind, mode, keys[0]);
                             for (other, tracker) in trackers.iter_mut().enumerate() {
@@ -4895,7 +5513,8 @@ mod win {
                         }
                     }
                     TalkKind::Dictate | TalkKind::Do => {
-                        if app.state::<RecordingController>().dto().phase != RecordingPhase::Idle {
+                        let phase = app.state::<RecordingController>().dto().phase;
+                        if super::recording_interrupts(&mut session.beside, phase) {
                             interrupted = true;
                         } else {
                             match limit_step(session.started.elapsed(), session.warned) {
@@ -4956,13 +5575,16 @@ mod win {
             notify(app, &crate::i18n::t("notifications.doNeedsModel"));
             return false;
         }
+        let beside;
         {
             let mut guard = SESSION.lock();
             if guard.is_some() {
                 return false;
             }
             let recording = app.state::<RecordingController>();
-            if recording.dto().phase != RecordingPhase::Idle {
+            let phase = recording.dto().phase;
+            beside = phase != RecordingPhase::Idle;
+            if beside && !super::dictates_beside(kind, phase) {
                 return false;
             }
             // An update install holds this gate from its busy check through
@@ -4974,7 +5596,8 @@ mod win {
                 return false;
             };
             // A Ctrl dictate key would otherwise paint Flare.
-            crate::commands::FLARE_SUPPRESSED.store(kind.voice_only(), Ordering::SeqCst);
+            let suppressed = super::flare_off(kind, beside, super::talk_keys(app).1);
+            crate::commands::FLARE_SUPPRESSED.store(suppressed, Ordering::SeqCst);
             let target = crate::clipboard_history::frontmost_target();
             // The window it started in, so the paste returns there even
             // after the user clicked elsewhere to show something.
@@ -4990,6 +5613,8 @@ mod win {
                 target,
                 released_in: None,
                 started: Instant::now(),
+                began_beside: beside,
+                beside,
                 pending: None,
                 esc: crate::esc_swallow::EscSwallow::start("talk take"),
                 warned: false,
@@ -5000,11 +5625,14 @@ mod win {
         crate::talk_practice::starting(app, kind);
         // Before the microphone opens: answers the key press at once and
         // keeps the chime out of the take. Not again for each task of Do
-        // mode: the companion shows it listens.
-        if crate::do_mode::take_begins(kind == TalkKind::Do) {
+        // mode: the companion shows it listens. Nor during a recording,
+        // which would keep the sound; the pill shows it listens.
+        if crate::do_mode::take_begins(kind == TalkKind::Do) && !beside {
             cue(app, crate::sound_cue::Cue::Start);
         }
-        if kind == TalkKind::Dictate {
+        // Linux cannot keep a window out of a recording, so there is no pill
+        // during one there.
+        if kind == TalkKind::Dictate && !(beside && cfg!(target_os = "linux")) {
             crate::dictation::pill::show(app);
         }
         if kind == TalkKind::Do {
@@ -5255,7 +5883,9 @@ mod win {
                 how == End::Stop,
                 how == End::Interrupted,
                 !already_stopped && session.started.elapsed() < MIN_TAKE,
-            );
+            )
+            // The recording would keep the sound.
+            .filter(|_| !session.beside);
             let ending = match session.kind {
                 TalkKind::Show => session
                     .recording_id
@@ -5655,9 +6285,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_install_that_was_set_up_before_met_the_earlier_do_key() {
-        assert_eq!(do_default_met(true), "moved");
-        assert_eq!(do_default_met(false), "new");
+    fn only_an_install_that_was_set_up_before_met_an_earlier_default() {
+        assert_eq!(default_met(true), "moved");
+        assert_eq!(default_met(false), "new");
     }
 
     #[test]
@@ -5708,27 +6338,37 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let free = [false; 3];
-        let claude = c"com.anthropic.claudefordesktop";
-        let old_mac = [TalkKey::Option, TalkKey::Fn, TalkKey::RightShift];
-        assert_eq!(of(old_mac, free, &[claude], false), [("show", "app", Some("Claude"))]);
-        assert_eq!(of(old_mac, free, &[], false), [], "Claude is not running");
+        // Claude opens on Option twice, but Clipy keeps the second tap.
         let mac = [MAC_DEFAULT_KEYS.0, MAC_DEFAULT_KEYS.1, beta_do_key(true)];
-        assert_eq!(of(mac, free, &[claude], false), []);
+        assert_eq!(of(mac, free, &[c"com.anthropic.claudefordesktop"], false), []);
         // A combination, in the one spelling it is stored in.
         let space = |keys| [TalkKey::Off, TalkKey::Off, TalkKey::parse(keys).unwrap()];
         assert_eq!(of(space("Alt+Space"), free, &[c"com.openai.chat"], false), [("do", "app", Some("ChatGPT"))]);
+        assert_eq!(of(space("Alt+Space"), free, &[], false), [], "ChatGPT is not running");
         for (_, _, theirs) in BACKGROUND_APPS {
             for key in theirs {
                 assert_eq!(TalkKey::parse(key).map(TalkKey::as_str), Some(*key));
             }
         }
-        // Windows: Right Shift is held to show, and F9 may be another app's.
+        // Windows: F9 may be another app's, and Right Shift is held to show by
+        // who picked it.
         let pc = [WINDOWS_DEFAULT_KEYS.0, WINDOWS_DEFAULT_KEYS.1, beta_do_key(false)];
-        assert_eq!(of(pc, free, &[], true), [("show", "filter_keys", None)]);
-        assert_eq!(of(pc, free, &[], false), [], "its shortcut is turned off");
+        assert_eq!(of(pc, free, &[], true), [], "Filter Keys does not open with Alt+Win");
         assert_eq!(of(pc, [false, false, true], &[], false), [("do", "taken", None)]);
+        let picked = [TalkKey::RightShift, WINDOWS_DEFAULT_KEYS.1, beta_do_key(false)];
+        assert_eq!(of(picked, free, &[], true), [("show", "filter_keys", None)]);
+        assert_eq!(of(picked, free, &[], false), [], "its shortcut is turned off");
         let tapped = [TalkKey::Off, TalkKey::RightControl, TalkKey::RightShift];
         assert_eq!(of(tapped, free, &[], true), []);
+    }
+
+    #[test]
+    fn right_shift_is_held_for_show_or_dictate_only() {
+        let (show, dictate) = WINDOWS_DEFAULT_KEYS;
+        assert!(!right_shift_is_held([show, dictate, TalkKey::Off]), "the defaults leave Filter Keys alone");
+        assert!(right_shift_is_held([TalkKey::RightShift, dictate, TalkKey::Off]));
+        assert!(right_shift_is_held([TalkKey::Off, TalkKey::RightShift, TalkKey::Off]));
+        assert!(!right_shift_is_held([TalkKey::Off, dictate, TalkKey::RightShift]));
     }
 
     #[test]
@@ -6063,25 +6703,67 @@ mod tests {
     }
 
     #[test]
-    fn windows_shows_with_right_shift_and_dictates_with_right_ctrl() {
-        let defaults = (TalkKey::RightShift, TalkKey::RightControl);
+    fn windows_shows_with_alt_win_and_dictates_with_ctrl_win() {
+        let defaults = (TalkKey::AltWin, TalkKey::ControlWin);
         assert_eq!(windows_keys(None, None), defaults);
         assert_eq!(
             windows_keys(None, Some(TalkKey::Function(9))),
-            (TalkKey::RightShift, TalkKey::Function(9))
+            (TalkKey::AltWin, TalkKey::Function(9))
         );
+        // Picked keys stay, the earlier defaults among them.
+        assert_eq!(
+            windows_keys(Some(TalkKey::RightShift), Some(TalkKey::RightControl)),
+            (TalkKey::RightShift, TalkKey::RightControl)
+        );
+        assert_eq!(windows_keys(Some(TalkKey::RightShift), None), (TalkKey::RightShift, TalkKey::ControlWin));
+        assert_eq!(windows_keys(None, Some(TalkKey::RightControl)), (TalkKey::AltWin, TalkKey::RightControl));
+        assert_eq!(windows_keys(Some(TalkKey::ControlWin), Some(TalkKey::AltWin)), (defaults.1, defaults.0));
         // Mac keys in the settings read as the Windows defaults.
-        assert_eq!(windows_keys(Some(TalkKey::Option), Some(TalkKey::Control)), (TalkKey::RightShift, TalkKey::Control));
+        assert_eq!(windows_keys(Some(TalkKey::Option), Some(TalkKey::Control)), (TalkKey::AltWin, TalkKey::Control));
         assert_eq!(windows_keys(Some(TalkKey::Fn), Some(TalkKey::Fn)), defaults);
         assert_eq!(
             windows_keys(Some(TalkKey::Off), Some(TalkKey::Off)),
             (TalkKey::Off, TalkKey::Off)
         );
-        // Ctrl to show takes the dictate key's Right Ctrl: dictation steps aside.
-        assert_eq!(
-            windows_keys(Some(TalkKey::Control), None),
-            (TalkKey::Control, TalkKey::Off)
-        );
+        // Ctrl to show takes the dictate key's Ctrl: dictation steps aside.
+        for show in [TalkKey::Control, TalkKey::RightControl] {
+            assert_eq!(windows_keys(Some(show), None), (show, TalkKey::Off));
+        }
+    }
+
+    #[test]
+    fn only_a_windows_key_nobody_picked_is_told_to_have_moved() {
+        let now = WINDOWS_DEFAULT_KEYS;
+        assert!(has_new_default((None, None), now));
+        assert!(has_new_default((Some(TalkKey::Function(8)), None), (TalkKey::Function(8), now.1)));
+        assert!(has_new_default((None, Some(TalkKey::Off)), (now.0, TalkKey::Off)));
+        let picked = (Some(TalkKey::RightShift), Some(TalkKey::RightControl));
+        assert!(!has_new_default(picked, (TalkKey::RightShift, TalkKey::RightControl)));
+        // Ctrl shows, so dictation was off before and still is.
+        assert!(!has_new_default((Some(TalkKey::Control), None), (TalkKey::Control, TalkKey::Off)));
+    }
+
+    #[test]
+    fn the_pairs_are_windows_keys_only() {
+        for (key, name) in [(TalkKey::ControlWin, "ctrl_win"), (TalkKey::AltWin, "alt_win")] {
+            assert_eq!(TalkKey::parse(name), Some(key));
+            assert_eq!(key.as_str(), name);
+            assert!(win_pair(key) && !win_allowed(key), "Linux reads win_allowed");
+            assert!(makes_shortcuts(key));
+            assert_eq!(linux_keys(Some(key), Some(key)), (TalkKey::Off, TalkKey::Off));
+            assert_eq!(modifier_keys(key, u64::MAX), None);
+            assert!(claimed(key).is_none());
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            for kind in [TalkKind::Show, TalkKind::Dictate, TalkKind::Do] {
+                assert!(key_allowed_here(key, kind).is_err());
+            }
+        }
+        assert!(!TalkKey::ControlWin.overlaps(TalkKey::AltWin));
+        assert!(!TalkKey::AltWin.overlaps(TalkKey::RightShift));
+        for ctrl in [TalkKey::Control, TalkKey::RightControl] {
+            assert!(ctrl.overlaps(TalkKey::ControlWin) && TalkKey::ControlWin.overlaps(ctrl));
+            assert!(!ctrl.overlaps(TalkKey::AltWin));
+        }
     }
 
     #[test]
@@ -6265,6 +6947,142 @@ mod tests {
         );
     }
 
+    const CTRL: [u16; 2] = [vk::CONTROL, vk::LCONTROL];
+    const ALT: [u16; 2] = [vk::MENU, vk::LMENU];
+    const WIN: [u16; 1] = [vk::LWIN];
+    const KEY_D: u16 = 0x44;
+
+    /// What the watcher does with one key over a press, given the codes that are
+    /// down from each moment on.
+    fn press(key: TalkKey, kind: TalkKind, steps: &[(u64, &[&[u16]])]) -> Vec<(u64, TalkAction)> {
+        let mut tracker = TalkTracker::for_kind(kind);
+        let end = steps.last().unwrap().0 + 60;
+        let mut actions = Vec::new();
+        for at in (0..end).step_by(15) {
+            let (_, codes) = steps.iter().rev().find(|(from, _)| *from <= at).unwrap();
+            let down = |code: u16| codes.iter().any(|some| some.contains(&code));
+            let read = win_read_keys(key, tracker.active().is_some(), down);
+            actions.extend(tracker.update(read, at).map(|action| (at, action)));
+        }
+        actions
+    }
+
+    #[test]
+    fn a_pair_is_held_in_either_order_and_ends_with_the_first_key_let_go() {
+        for (key, kind, first) in [
+            (TalkKey::ControlWin, TalkKind::Dictate, &CTRL[..]),
+            (TalkKey::AltWin, TalkKind::Show, &ALT[..]),
+        ] {
+            for (down_first, up_last) in [(first, first), (&WIN[..], &WIN[..]), (first, &WIN[..]), (&WIN[..], first)] {
+                let actions = press(
+                    key,
+                    kind,
+                    &[(0, &[down_first]), (90, &[first, &WIN]), (2_100, &[up_last]), (2_250, &[])],
+                );
+                assert_eq!(
+                    actions,
+                    [(390, TalkAction::Start(TalkMode::Hold)), (2_100, TalkAction::Stop)],
+                    "{key:?}"
+                );
+            }
+            // One of the two on its own does nothing, however long.
+            assert_eq!(press(key, kind, &[(0, &[first]), (3_000, &[])]), []);
+            assert_eq!(press(key, kind, &[(0, &[&WIN]), (3_000, &[])]), []);
+        }
+        // The right-hand keys are the same pair.
+        let right = win_read_keys(TalkKey::ControlWin, false, held(&[vk::CONTROL, vk::RCONTROL, vk::RWIN]));
+        assert!(right.trigger && !right.other_key);
+        let right = win_read_keys(TalkKey::AltWin, false, held(&[vk::MENU, vk::RMENU, vk::RWIN]));
+        assert!(right.trigger && !right.other_key);
+    }
+
+    #[test]
+    fn a_third_key_makes_a_pair_windows_own_shortcut() {
+        for (key, kind, first) in [
+            (TalkKey::ControlWin, TalkKind::Dictate, &CTRL[..]),
+            (TalkKey::AltWin, TalkKind::Show, &ALT[..]),
+        ] {
+            // A new desktop, or the date and time: nothing starts, then or later.
+            let quick = press(
+                key,
+                kind,
+                &[(0, &[first]), (30, &[first, &WIN]), (150, &[first, &WIN, &[KEY_D]]), (240, &[first, &WIN]), (3_000, &[])],
+            );
+            assert_eq!(quick, []);
+            // After a slow start the take is thrown away at once.
+            let slow = press(key, kind, &[(0, &[first, &WIN]), (600, &[first, &WIN, &[KEY_D]]), (2_000, &[])]);
+            assert_eq!(slow, [(300, TalkAction::Start(TalkMode::Hold)), (600, TalkAction::Cancel)]);
+        }
+        // Ctrl+Alt+Win is neither pair, and AltGr brings a Ctrl of its own.
+        let all: &[u16] = &[vk::CONTROL, vk::LCONTROL, vk::MENU, vk::RMENU, vk::LWIN];
+        for key in [TalkKey::ControlWin, TalkKey::AltWin] {
+            let read = win_read_keys(key, false, |code| all.contains(&code));
+            assert!(read.trigger && read.other_key, "{key:?}");
+        }
+        let click = win_read_keys(TalkKey::AltWin, false, held(&[vk::MENU, vk::LMENU, vk::LWIN, 0x01]));
+        assert!(click.click && !click.other_key, "a click with the Windows key is Windows'");
+    }
+
+    #[test]
+    fn space_with_a_pair_goes_hands_free_and_a_press_of_the_pair_ends_it() {
+        for (key, kind, first) in [
+            (TalkKey::ControlWin, TalkKind::Dictate, &CTRL[..]),
+            (TalkKey::AltWin, TalkKind::Show, &ALT[..]),
+        ] {
+            assert!(space_hands_free(key));
+            let actions = press(
+                key,
+                kind,
+                &[
+                    (0, &[first, &WIN]),
+                    (90, &[first, &WIN, &[vk::SPACE]]),
+                    (180, &[first, &WIN]),
+                    (240, &[]),
+                    (5_100, &[first, &WIN]),
+                    (5_250, &[&WIN]),
+                    (5_310, &[]),
+                ],
+            );
+            assert_eq!(
+                actions,
+                [(90, TalkAction::Start(TalkMode::HandsFree)), (5_250, TalkAction::Stop)],
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_points_while_alt_and_win_are_held_to_show() {
+        let codes: &[u16] = &[vk::MENU, vk::LMENU, vk::LWIN, vk::CONTROL, vk::LCONTROL];
+        let pointing = win_read_keys(TalkKey::AltWin, true, |code| codes.contains(&code));
+        assert!(pointing.trigger && !pointing.other_key);
+    }
+
+    #[test]
+    fn start_and_the_menu_bar_stay_closed_once_per_press_of_a_pair() {
+        let keys = [TalkKey::AltWin, TalkKey::ControlWin, TalkKey::Function(9)];
+        let mut mask = PairMask::default();
+        let mut due = |codes: &[&[u16]]| mask.due(keys, |code| codes.iter().any(|some| some.contains(&code)));
+        assert!(!due(&[&WIN]), "the Windows key alone opens Start");
+        assert!(due(&[&WIN, &CTRL]));
+        assert!(!due(&[&WIN, &CTRL]), "once");
+        assert!(!due(&[&CTRL]));
+        assert!(due(&[&WIN, &CTRL]), "the Windows key again while Ctrl stays down");
+        assert!(!due(&[]));
+        assert!(due(&[&ALT, &WIN]));
+        // The key that is pressed for it is not one the person presses.
+        assert!(!due(&[&ALT, &WIN, &[vk::NOTHING]]));
+        assert!(!due(&[]));
+        assert!(!due(&[&CTRL, &WIN, &[KEY_D]]), "Windows' own shortcut");
+        assert!(!due(&[&CTRL, &ALT, &WIN]));
+        // Only for a pair that is a talk key.
+        let mut mask = PairMask::default();
+        let ctrl_win = held(&[vk::CONTROL, vk::LCONTROL, vk::LWIN]);
+        assert!(!mask.due([TalkKey::RightShift, TalkKey::RightControl, TalkKey::Off], ctrl_win));
+        let read = win_read_keys(TalkKey::ControlWin, false, held(&[vk::CONTROL, vk::LCONTROL, vk::LWIN, vk::NOTHING]));
+        assert!(read.trigger && !read.other_key);
+    }
+
     #[test]
     fn windows_any_other_key_or_ctrl_click_makes_a_shortcut() {
         // Ctrl+C.
@@ -6318,6 +7136,175 @@ mod tests {
     }
 
     #[test]
+    fn only_a_dictation_begins_during_a_recording() {
+        use crate::types::RecordingPhase::*;
+        for phase in [Recording, Paused] {
+            assert!(dictates_beside(TalkKind::Dictate, phase));
+            assert!(!dictates_beside(TalkKind::Show, phase));
+            assert!(!dictates_beside(TalkKind::Do, phase));
+        }
+        for phase in [Idle, Countdown, Stopping, Uploading] {
+            assert!(!dictates_beside(TalkKind::Dictate, phase));
+        }
+    }
+
+    #[test]
+    fn right_ctrl_draws_unless_it_dictates_in_this_recording() {
+        assert!(right_ctrl_is_talks(TalkKey::RightControl, true, true));
+        // No recording, nothing to transcribe with, another dictate key.
+        assert!(!right_ctrl_is_talks(TalkKey::RightControl, false, true));
+        assert!(!right_ctrl_is_talks(TalkKey::RightControl, true, false));
+        for key in [TalkKey::Control, TalkKey::Function(9), TalkKey::Off] {
+            assert!(!right_ctrl_is_talks(key, true, true));
+        }
+    }
+
+    #[test]
+    fn flare_draws_on_during_a_dictation_beside_a_recording() {
+        assert!(flare_off(TalkKind::Dictate, false, TalkKey::Control));
+        assert!(flare_off(TalkKind::Do, false, TalkKey::Fn));
+        assert!(!flare_off(TalkKind::Show, false, TalkKey::Fn));
+        for key in [TalkKey::Control, TalkKey::RightControl, TalkKey::Fn] {
+            assert!(!flare_off(TalkKind::Dictate, true, key));
+        }
+        // A combination may hold Control for as long as the person talks.
+        let combo = TalkKey::parse("Ctrl+Alt+KeyD").unwrap();
+        assert!(flare_off(TalkKind::Dictate, true, combo));
+    }
+
+    #[test]
+    fn control_held_draws_during_a_recording_and_pressed_twice_dictates() {
+        let mut tracker = TalkTracker::for_kind(TalkKind::Dictate);
+        assert!(taps_only(TalkKey::Control, true) && !taps_only(TalkKey::Control, false));
+        assert!(!taps_only(TalkKey::RightControl, true) && !taps_only(TalkKey::Fn, true));
+        tracker.set_hold_draws(true);
+        let mut at = |trigger, ms| tracker.update(keys(trigger), ms);
+        // Held to draw, for as long as it takes.
+        for (down, ms) in [(true, 0), (true, 400), (true, 3_000), (false, 3_100)] {
+            assert_eq!(at(down, ms), None);
+        }
+        // Pressed twice: it listens, hands-free.
+        assert_eq!(at(true, 5_000), None);
+        assert_eq!(at(false, 5_080), None);
+        assert_eq!(at(true, 5_200), None);
+        assert_eq!(at(false, 5_280), Some(TalkAction::Start(TalkMode::HandsFree)));
+        // Held meanwhile it draws and the dictation goes on; a tap ends it.
+        assert_eq!(at(true, 6_000), None);
+        assert_eq!(at(false, 7_000), None);
+        assert_eq!(at(true, 8_000), None);
+        assert_eq!(at(false, 8_100), Some(TalkAction::Stop));
+        // A tap, then a hold to draw, is no double tap, nor is the next tap.
+        for (down, ms) in [(true, 20_000), (false, 20_080), (true, 20_200), (true, 20_900), (false, 21_000)] {
+            assert_eq!(at(down, ms), None);
+        }
+        assert_eq!(at(true, 21_100), None);
+        assert_eq!(at(false, 21_180), None);
+        assert!(!tracker.claim_wanted(21_200), "the next press may draw, which a key Clipy keeps cannot");
+    }
+
+    #[test]
+    fn a_shortcut_on_the_dictate_key_does_not_end_a_hands_free_dictation_beside_a_recording() {
+        const R: u16 = 0x52;
+        const CTRL: [u16; 2] = [vk::CONTROL, vk::LCONTROL];
+        let mut tracker = TalkTracker::for_kind(TalkKind::Dictate);
+        tracker.set_hold_draws(true);
+        for (down, ms) in [(true, 0), (false, 80), (true, 200)] {
+            assert_eq!(tracker.update(keys(down), ms), None);
+        }
+        assert_eq!(tracker.update(keys(false), 280), Some(TalkAction::Start(TalkMode::HandsFree)));
+        let mut chord = false;
+        let mut press = |more: &[u16], ms| {
+            tracker.update(win_read_beside(TalkKey::Control, &mut chord, |code| more.contains(&code)), ms)
+        };
+        // Ctrl+Alt+R, also let go with Alt first, and AltGr (Left Ctrl + Alt).
+        let ctrl = |more: &[u16]| [&CTRL[..], more].concat();
+        for (at, codes) in
+            [ctrl(&[]), ctrl(&[vk::MENU]), ctrl(&[vk::MENU, R]), ctrl(&[R]), ctrl(&[]), vec![], ctrl(&[vk::MENU]), vec![]]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(press(&codes, 2_000 + 15 * at as u64), None, "{codes:x?}");
+        }
+        // A plain tap still ends it.
+        assert_eq!(press(&ctrl(&[]), 3_000), None);
+        assert_eq!(press(&[], 3_100), Some(TalkAction::Stop));
+    }
+
+    #[test]
+    fn a_hold_that_drew_as_the_recording_ended_starts_nothing() {
+        let mut tracker = TalkTracker::for_kind(TalkKind::Dictate);
+        tracker.set_hold_draws(true);
+        assert_eq!(tracker.update(keys(true), 0), None);
+        tracker.set_hold_draws(false);
+        assert_eq!(tracker.update(keys(true), 1_000), None);
+        assert_eq!(tracker.update(keys(false), 1_100), None);
+        // The next hold dictates again.
+        assert_eq!(tracker.update(keys(true), 2_000), None);
+        assert_eq!(tracker.update(keys(true), 2_400), Some(TalkAction::Start(TalkMode::Hold)));
+    }
+
+    #[test]
+    fn working_on_during_a_recording_does_not_throw_the_dictation_away() {
+        const R: u16 = 0x52;
+        const C: u16 = 0x43;
+        for (key, own) in [
+            (TalkKey::RightControl, &[vk::CONTROL, vk::RCONTROL][..]),
+            (TalkKey::Function(9), &[vk::F1 + 8]),
+            (TalkKey::ControlWin, &[vk::CONTROL, vk::LCONTROL, vk::LWIN]),
+        ] {
+            let mut tracker = TalkTracker::for_kind(TalkKind::Dictate);
+            let mut alt = false;
+            let press = |tracker: &mut TalkTracker, alt: &mut bool, more: &[u16], ms| {
+                let codes = [own, more].concat();
+                tracker.update(win_read_beside(key, alt, |code| codes.contains(&code)), ms)
+            };
+            assert_eq!(press(&mut tracker, &mut alt, &[], 0), None);
+            assert_eq!(press(&mut tracker, &mut alt, &[], 400), Some(TalkAction::Start(TalkMode::Hold)));
+            // Stop is clicked, a Flare is drawn, Ctrl+Alt+R is pressed and let
+            // go with Alt first.
+            for (at, more) in [&[vk::MOUSE[0]][..], &[], &[vk::LCONTROL], &[], &[vk::MENU], &[vk::MENU, R], &[R], &[]]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(press(&mut tracker, &mut alt, more, 500 + 15 * at as u64), None, "{more:x?}");
+            }
+            // Let go: the words are pasted.
+            assert_eq!(tracker.update(win_read_beside(key, &mut alt, |_| false), 900), Some(TalkAction::Stop));
+            // A slow Ctrl+C is still a shortcut.
+            press(&mut tracker, &mut alt, &[], 2_000);
+            assert_eq!(press(&mut tracker, &mut alt, &[], 2_400), Some(TalkAction::Start(TalkMode::Hold)));
+            assert_eq!(press(&mut tracker, &mut alt, &[C], 2_500), Some(TalkAction::Cancel));
+        }
+    }
+
+    #[test]
+    fn the_alt_of_alt_win_is_no_shortcut_during_a_recording() {
+        const C: u16 = 0x43;
+        let pair = [vk::MENU, vk::LMENU, vk::LWIN];
+        let mut chord = false;
+        let mut read = |codes: &[u16]| win_read_beside(TalkKey::AltWin, &mut chord, |code| codes.contains(&code));
+        assert!(read(&pair).trigger);
+        // Held to dictate, a third key makes it Windows' shortcut.
+        assert!(read(&[&pair[..], &[C]].concat()).other_key);
+        // Hands-free, an Alt shortcut leaves the dictation alone.
+        assert!(!read(&[vk::MENU, vk::LMENU, C]).other_key);
+    }
+
+    #[test]
+    fn a_dictation_outlives_the_recording_it_began_in_but_not_the_next() {
+        use crate::types::RecordingPhase::*;
+        let mut beside = true;
+        for phase in [Recording, Paused, Recording, Stopping, Uploading, Idle] {
+            assert!(!recording_interrupts(&mut beside, phase), "{phase:?}");
+        }
+        assert!(recording_interrupts(&mut beside, Countdown));
+        // Begun with no recording: the first one ends it, as before.
+        let mut beside = false;
+        assert!(!recording_interrupts(&mut beside, Idle));
+        assert!(recording_interrupts(&mut beside, Countdown));
+    }
+
+    #[test]
     fn the_show_display_is_the_one_under_the_pointer_or_none() {
         // A primary display and one to its left, at a negative origin.
         let displays = [(0, 0.0, 0.0, 1920, 1080), (3, -2560.0, 0.0, 2560, 1440)];
@@ -6350,6 +7337,13 @@ mod tests {
         assert_eq!(win_captured_key(&[vk::SHIFT, vk::RSHIFT]), Some(Ok(TalkKey::RightShift)));
         assert_eq!(win_captured_key(&[0x70]), Some(Ok(TalkKey::Function(1))));
         assert_eq!(win_captured_key(&[vk::F20]), Some(Ok(TalkKey::Function(20))));
+        // Either side of a pair, with the generic codes Windows adds.
+        for held in [&[vk::CONTROL, vk::LCONTROL, vk::LWIN][..], &[vk::RWIN, vk::RCONTROL, vk::CONTROL]] {
+            assert_eq!(win_captured_key(held), Some(Ok(TalkKey::ControlWin)), "{held:?}");
+        }
+        for held in [&[vk::MENU, vk::LMENU, vk::LWIN][..], &[vk::LWIN, vk::RMENU, vk::MENU]] {
+            assert_eq!(win_captured_key(held), Some(Ok(TalkKey::AltWin)), "{held:?}");
+        }
         // F21 and up, left Shift, Alt, the Windows key, a letter, a combination.
         for held in [
             &[0x84u16][..],
@@ -6358,19 +7352,21 @@ mod tests {
             &[0x5B],
             &[0x41],
             &[vk::CONTROL, vk::RCONTROL, vk::RSHIFT, vk::SHIFT],
+            &[vk::CONTROL, vk::LCONTROL, vk::LWIN, 0x44],
+            &[vk::CONTROL, vk::LCONTROL, vk::MENU, vk::RMENU, vk::LWIN],
         ] {
             assert_eq!(win_captured_key(held), Some(Err(())), "{held:?}");
         }
     }
 
     #[test]
-    fn right_option_shows_and_fn_dictates_by_default() {
+    fn either_option_shows_and_fn_dictates_by_default() {
         assert_eq!(
             resolve_keys_from(None, None, MAC_DEFAULT_KEYS),
-            (TalkKey::RightOption, TalkKey::Fn)
+            (TalkKey::Option, TalkKey::Fn)
         );
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        assert_eq!(resolve_keys(None, None), (TalkKey::RightOption, TalkKey::Fn));
+        assert_eq!(resolve_keys(None, None), (TalkKey::Option, TalkKey::Fn));
         #[cfg(target_os = "linux")]
         assert_eq!(resolve_keys(None, None), LINUX_DEFAULT_KEYS);
         // Someone who made Fn their show key keeps it; dictation steps aside.
@@ -6427,8 +7423,8 @@ mod tests {
         // Option and Right Option are Mac keys, so this uses the Mac's
         // defaults whatever platform the tests run on.
         assert_eq!(
-            resolve_keys_from(None, Some(TalkKey::Option), MAC_DEFAULT_KEYS),
-            (TalkKey::RightOption, TalkKey::Off)
+            resolve_keys_from(None, Some(TalkKey::RightOption), MAC_DEFAULT_KEYS),
+            (TalkKey::Option, TalkKey::Off)
         );
         assert_eq!(
             resolve_keys_from(Some(TalkKey::RightOption), Some(TalkKey::Option), MAC_DEFAULT_KEYS),
@@ -6679,13 +7675,10 @@ mod tests {
 
     #[test]
     fn an_update_never_changes_the_key_someone_holds() {
-        let (option, control) = (Some(TalkKey::Option), Some(TalkKey::Control));
-        assert_eq!(earlier_keys(None, true, false, false), (option, control));
-        assert_eq!(earlier_keys(Some("fn"), true, false, false), (option, None), "Fn is settled");
-        assert_eq!(earlier_keys(None, false, false, false), (None, None), "a new install gets the new ones");
-        assert_eq!(earlier_keys(None, true, true, true), (None, None), "a chosen key stays");
-        assert_eq!(earlier_keys(Some("fn"), true, true, false), (None, None), "so does a cleared one");
-        assert_eq!(earlier_keys(Some(SETTLED_NOW), true, false, false), (None, None), "a reset gives the new ones");
+        assert_eq!(earlier_dictate_key(false, true, false), Some(TalkKey::Control));
+        assert_eq!(earlier_dictate_key(true, true, false), None, "settled, or a reset asked for the new ones");
+        assert_eq!(earlier_dictate_key(false, false, false), None, "a new install gets the new ones");
+        assert_eq!(earlier_dictate_key(false, true, true), None, "a chosen key stays");
     }
 
     #[test]
@@ -6752,8 +7745,51 @@ mod tests {
     }
 
     #[test]
-    fn right_option_is_the_default_talk_key() {
-        assert_eq!(TalkKey::default(), TalkKey::RightOption);
+    fn either_option_is_the_default_talk_key() {
+        assert_eq!(TalkKey::default(), TalkKey::Option);
+    }
+
+    #[test]
+    fn only_the_second_tap_of_a_double_tap_is_kept_from_other_apps() {
+        let key = |trigger| TalkKeys { trigger, ..TalkKeys::default() };
+        let mut tracker = TalkTracker::for_kind(TalkKind::Show);
+        assert!(!tracker.claim_wanted(0), "nothing pressed yet");
+        tracker.update(key(true), 0);
+        assert!(!tracker.claim_wanted(50), "the first tap is every app's");
+        tracker.update(key(false), 100);
+        assert!(tracker.claim_wanted(100 + DOUBLE_TAP_GAP_MS));
+        assert!(!tracker.claim_wanted(101 + DOUBLE_TAP_GAP_MS), "too late to be a double tap");
+        assert_eq!(tracker.update(key(true), 200), Some(TalkAction::Start(TalkMode::HandsFree)));
+        assert!(tracker.claim_wanted(900), "until it is let go");
+        tracker.update(key(false), 1_000);
+        assert!(!tracker.claim_wanted(1_000));
+
+        // A shortcut (Option+E) is never a tap, so nothing is kept after it.
+        let mut tracker = TalkTracker::for_kind(TalkKind::Show);
+        tracker.update(TalkKeys { trigger: true, other_key: true, ..TalkKeys::default() }, 0);
+        tracker.update(key(false), 80);
+        assert!(!tracker.claim_wanted(90));
+    }
+
+    #[test]
+    fn a_kept_key_names_the_same_presses_the_talk_key_reads() {
+        // Left and right, with their device bits, as `modifier_keys` sees them.
+        for (key, flags) in [
+            (TalkKey::Option, 0x80120),
+            (TalkKey::Option, 0x80140),
+            (TalkKey::RightOption, 0x80140),
+            (TalkKey::Control, 0x40101),
+            (TalkKey::RightShift, 0x20104),
+            (TalkKey::RightCommand, 0x100110),
+        ] {
+            assert!(claimed(key).unwrap().flag & flags != 0, "{key:?}");
+            assert_eq!(modifier_keys(key, flags).unwrap().0, true, "{key:?}");
+        }
+        assert_eq!(claimed(TalkKey::RightOption).unwrap().flag & 0x80120, 0, "not the left one");
+        assert!(claimed(TalkKey::Fn).is_some());
+        for key in [TalkKey::Off, TalkKey::Function(5), TalkKey::parse("Ctrl+KeyD").unwrap()] {
+            assert!(claimed(key).is_none(), "{key:?}");
+        }
     }
 
     #[test]

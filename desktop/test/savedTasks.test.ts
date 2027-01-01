@@ -22,7 +22,7 @@ const inEnglish = (children: ReactNode) => h(IntlProvider, { locale: "en", messa
 type Ended = Extract<Card, { kind: "ended" }>;
 
 function card(change: Partial<Ended>): string {
-  const ended: Ended = { kind: "ended", how: "done", summary: "", steps: [], recording: false, guide: false, note: null, againAtMs: null, saving: "no", finish: false, ...change };
+  const ended: Ended = { kind: "ended", how: "done", summary: "", steps: [], recording: false, guide: false, note: null, againAtMs: null, saving: "no", finish: false, script: [], sending: "no", ...change };
   shown.ui = { phase: "done", mode: "background", task: "Add Ada", line: "", handsFree: false, recording: null, card: ended };
   return renderToStaticMarkup(inEnglish(h(ActCard)));
 }
@@ -35,6 +35,10 @@ describe("the card of a run that ended", () => {
     const cannot = card({ saving: { cannot: "drag" } });
     expect(cannot).toContain(words.cannotSave.drag);
     expect(cannot).not.toContain(words.saveToRepeat);
+    // Every reason the app can give has words.
+    for (const why of ["place", "drag", "text", "address", "dial", "long", "nothing", "unfinished", "other"] as const) {
+      expect(card({ saving: { cannot: why } }), why).toContain(words.cannotSave[why]);
+    }
   });
 
   it("offers the AI for the rest of a saved task that stopped at a step", () => {

@@ -41,6 +41,7 @@ export type IconName =
   | "star"
   | "starFilled"
   | "edit"
+  | "scissors"
   | "trash"
   | "search"
   | "link"
@@ -137,6 +138,8 @@ export function Icon({ name, size = 20, className }: { name: IconName; size?: nu
       return <svg {...shared} fill="currentColor"><path d="M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8L12 16.9l-5.3 2.7 1-5.8-4.2-4.1 5.9-.9z" /></svg>;
     case "edit":
       return <svg {...shared}><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z" /><path d="m13.5 6.5 4 4" /></svg>;
+    case "scissors":
+      return <svg {...shared}><circle cx="6" cy="6.5" r="2.7" /><circle cx="6" cy="17.5" r="2.7" /><path d="M8.3 8 20 17" /><path d="M8.3 16 20 7" /></svg>;
     case "trash":
       return <svg {...shared}><path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" /><path d="M9 7V4h6v3" /></svg>;
     case "search":
@@ -326,7 +329,13 @@ export function Switch({
 /** Keeps the gap between the icon and its text crossable by the pointer. */
 const TIP_CLOSE_DELAY_MS = 120;
 const TIP_WIDTH = 280;
+/** A long text (what a task sends) gets a wider box, so it needs no scrolling. */
+const TIP_WIDE = 400;
+const TIP_LONG_CHARS = 450;
 const TIP_EDGE = 8;
+
+/** What goes behind the info icon: one paragraph or several. Empty ones are left out. */
+export type InfoText = string | Array<string | null | undefined | false>;
 
 /**
  * The longer explanation of a setting, behind a small info icon beside its
@@ -334,13 +343,15 @@ const TIP_EDGE = 8;
  * open), and closes with Escape. Drawn over the whole window in fixed
  * position, so the scrolling pane it sits in cannot cut it off.
  */
-export function InfoTip({ text, labelledBy }: { text: string | string[]; labelledBy?: string }) {
+export function InfoTip({ text, labelledBy }: { text: InfoText; labelledBy?: string }) {
   const t = useTranslations("desktop.ui");
   const id = useId();
   const button = useRef<HTMLButtonElement | null>(null);
   const tip = useRef<HTMLDivElement | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const pinned = useRef(false);
+  // A press on the text takes the focus off the icon, and must not close it.
+  const pressingText = useRef(false);
   const [open, setOpen] = useState(false);
   const [at, setAt] = useState<{ left: number; top: number } | null>(null);
 
@@ -362,6 +373,8 @@ export function InfoTip({ text, labelledBy }: { text: string | string[]; labelle
   };
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
+  const paragraphs = (Array.isArray(text) ? text : [text]).filter((part): part is string => Boolean(part));
+  const width = paragraphs.join("").length > TIP_LONG_CHARS ? TIP_WIDE : TIP_WIDTH;
   const place = () => {
     const anchor = button.current?.getBoundingClientRect();
     const box = tip.current?.getBoundingClientRect();
@@ -369,7 +382,7 @@ export function InfoTip({ text, labelledBy }: { text: string | string[]; labelle
     const below = anchor.bottom + 6;
     const fitsBelow = below + box.height <= window.innerHeight - TIP_EDGE;
     setAt({
-      left: Math.max(TIP_EDGE, Math.min(anchor.left - 12, window.innerWidth - TIP_WIDTH - TIP_EDGE)),
+      left: Math.max(TIP_EDGE, Math.min(anchor.left - 12, window.innerWidth - width - TIP_EDGE)),
       top: fitsBelow ? below : Math.max(TIP_EDGE, anchor.top - box.height - 6),
     });
   };
@@ -406,7 +419,6 @@ export function InfoTip({ text, labelledBy }: { text: string | string[]; labelle
     };
   }, [open]);
 
-  const paragraphs = (Array.isArray(text) ? text : [text]).filter(Boolean);
   if (paragraphs.length === 0) return null;
   return (
     <>
@@ -420,7 +432,10 @@ export function InfoTip({ text, labelledBy }: { text: string | string[]; labelle
         onMouseEnter={show}
         onMouseLeave={hideSoon}
         onFocus={show}
-        onBlur={hide}
+        onBlur={() => {
+          if (!pressingText.current) hide();
+          pressingText.current = false;
+        }}
         onClick={() => {
           pinned.current = true;
           show();
@@ -435,9 +450,14 @@ export function InfoTip({ text, labelledBy }: { text: string | string[]; labelle
             ref={tip}
             id={`${id}-tip`}
             role="tooltip"
+            onPointerDown={() => {
+              // Text being selected or scrolled stays until a press outside or Escape.
+              pinned.current = true;
+              pressingText.current = document.activeElement === button.current;
+            }}
             onMouseEnter={show}
             onMouseLeave={hideSoon}
-            style={{ width: TIP_WIDTH, left: at?.left ?? 0, top: at?.top ?? 0, visibility: at ? "visible" : "hidden" }}
+            style={{ width, left: at?.left ?? 0, top: at?.top ?? 0, visibility: at ? "visible" : "hidden" }}
             className="fixed z-[100] max-h-[60vh] space-y-1.5 overflow-y-auto rounded-xl border border-subtle bg-surface px-3.5 py-3 text-[12.5px] font-normal leading-snug text-ink-text shadow-pop"
           >
             {paragraphs.map((paragraph) => (
@@ -467,7 +487,7 @@ export function SettingRow({
   icon?: IconName;
   title: ReactNode;
   subtitle?: string;
-  more?: string | string[];
+  more?: InfoText;
   trailing?: ReactNode;
   children?: ReactNode;
   disabled?: boolean;
@@ -500,12 +520,23 @@ export function SettingRow({
   );
 }
 
+/** One short line of help outside a row, with the rest behind the info icon. */
+export function HelpLine({ text, more, className = "" }: { text: string; more?: InfoText; className?: string }) {
+  const id = useId();
+  return (
+    <div className={`flex items-center gap-1 text-[12px] leading-snug ${className || "text-ink-secondary"}`}>
+      <p id={id} className="min-w-0">{text}</p>
+      {more && <InfoTip text={more} labelledBy={id} />}
+    </div>
+  );
+}
+
 /** A small label beside a name: "Beta", "Recommended". */
 export function Badge({ children }: { children: ReactNode }) {
   return <span className="shrink-0 rounded-full bg-spark-50 px-2 py-0.5 text-[11px] font-bold text-[#9A6400]">{children}</span>;
 }
 
-export function SectionTitle({ children, more }: { children: ReactNode; more?: string | string[] }) {
+export function SectionTitle({ children, more }: { children: ReactNode; more?: InfoText }) {
   const id = useId();
   return (
     <div className="flex items-center gap-1 px-5 pb-2 pt-5">

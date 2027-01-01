@@ -423,6 +423,11 @@ pub(crate) fn interval_in_range(min: (u32, u32), max: (u32, u32)) -> Option<(u32
 // Capture
 // ===========================================================================
 
+/// `AVFMT_FLAG_NONBLOCK`, as FFmpeg's `fflags` option takes it. By number:
+/// FFmpeg gives this flag no name, and an unknown name fails the open with
+/// "Invalid argument" (no camera started on Linux before 2026-12-28).
+const NONBLOCK_FLAG: &str = "+4";
+
 /// What FFmpeg opens: a URL, the input format that reads it, and its
 /// options. `video4linux2` for cameras; tests use `lavfi`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,7 +442,7 @@ impl CameraInput {
     pub(crate) fn v4l2(node: &Path, mode: Option<Mode>) -> Self {
         // Non-blocking reads let the loop notice a stop request and a
         // stalled camera instead of waiting in the driver forever.
-        let mut options = vec![("fflags".to_string(), "nonblock".to_string())];
+        let mut options = vec![("fflags".to_string(), NONBLOCK_FLAG.to_string())];
         match mode {
             Some(mode) => {
                 options.push(("input_format".into(), mode.kind.ffmpeg_name().into()));
@@ -1665,12 +1670,22 @@ mod tests {
         assert_eq!(options["input_format"], "mjpeg");
         assert_eq!(options["video_size"], "1280x720");
         assert_eq!(options["framerate"], "30/1");
-        assert_eq!(options["fflags"], "nonblock");
+        assert_eq!(options["fflags"], NONBLOCK_FLAG);
 
         let fallback = CameraInput::v4l2(Path::new("/dev/video0"), None);
         let options: HashMap<_, _> = fallback.options.into_iter().collect();
         assert_eq!(options["framerate"], "30");
         assert!(!options.contains_key("video_size"));
+    }
+
+    /// FFmpeg refuses the whole open for one option it cannot read.
+    #[test]
+    fn ffmpeg_takes_the_nonblock_flag() {
+        let mut input = CameraInput::lavfi("testsrc2=size=64x64:rate=30");
+        input.options = vec![("fflags".to_string(), NONBLOCK_FLAG.to_string())];
+        CameraReader::open(&input, None).expect("opens with the flag");
+        input.options[0].1 = "nonblock".to_string();
+        assert!(CameraReader::open(&input, None).is_err(), "FFmpeg knows no such name");
     }
 
     #[test]

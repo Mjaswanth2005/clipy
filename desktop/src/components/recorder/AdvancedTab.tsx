@@ -17,7 +17,8 @@ import {
 } from "../../lib/bridge";
 import { LOCAL_EDITION } from "../../lib/edition";
 import { deviceName, isLinux, isMacOS } from "../../lib/platform";
-import { SectionTitle, SettingRow, Switch } from "./ui";
+import { DoModels } from "./DoModels";
+import { HelpLine, SectionTitle, SettingRow, Switch } from "./ui";
 
 /** An action's error, without the "Error: " a rejection carries. */
 function errorText(err: unknown): string {
@@ -94,7 +95,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
  * recordings, for when someone shows a problem with Clipy itself. Rust owns the values
  * (`capture_visibility.rs`) and refuses a change during a recording, so the
  * error from a refused change is shown here. Below them, and not tied to the
- * Advanced mode switch: tips (`tips.rs`) and "Start over as a new user"
+ * Advanced mode switch: the models that Do uses (`DoModels.tsx`), tips (`tips.rs`) and "Start over as a new user"
  * (`fresh_reset.rs`).
  */
 export function AdvancedTab() {
@@ -146,12 +147,13 @@ export function AdvancedTab() {
 
   return (
     <div>
-      <p className="px-5 pb-1 pt-4 text-[12px] leading-snug text-ink-secondary">{t("intro")}</p>
+      <HelpLine className="px-5 pb-1 pt-4 text-ink-secondary" text={t("intro")} more={t("moreIntro")} />
       {error && <ErrorLine text={error} />}
       <SettingRow
         icon="bug"
         title={t("mode.title")}
         subtitle={t("mode.subtitle")}
+        more={t("mode.more")}
         trailing={
           <Switch
             checked={enabled}
@@ -178,7 +180,8 @@ export function AdvancedTab() {
       />
       <SettingRow
         title={t("clipboard.title")}
-        subtitle={isLinux ? t("clipboard.linux") : t("clipboard.subtitle")}
+        subtitle={t("clipboard.subtitle")}
+        more={isLinux ? t("clipboard.moreLinux") : undefined}
         disabled={!enabled}
         trailing={
           <Switch
@@ -208,6 +211,7 @@ export function AdvancedTab() {
       <p className="px-5 pt-3 text-[12px] leading-snug text-ink-secondary">
         {isMacOS ? t("footer.mac") : t("footer.other")}
       </p>
+      <DoModels />
       <TipsSection />
       <StartOverSection />
     </div>

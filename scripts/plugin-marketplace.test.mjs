@@ -39,3 +39,18 @@ test("every Claude plugin folder is listed exactly once in the marketplace", () 
   assert.equal(new Set(sources).size, sources.length, "duplicate marketplace source folders");
   assert.deepEqual(sources.sort(), folders.sort(), "marketplace sources must match the Claude plugin folders in plugins/");
 });
+
+// plugins/clipy is also an Agent Plugin (agent-plugins.org), the format that
+// GitHub Copilot's marketplace and the Hermes catalog read. Its files repeat what
+// the Claude manifest says, so keep the two in step.
+test("the clipy Agent Plugin matches the Claude plugin", () => {
+  const read = (file) => JSON.parse(readFileSync(join(root, "plugins/clipy", file), "utf8"));
+  const claude = read(".claude-plugin/plugin.json");
+  const agent = read("plugin.json");
+  for (const field of ["name", "version", "homepage", "repository", "license"]) {
+    assert.equal(agent[field], claude[field], `plugins/clipy: plugin.json and the Claude manifest differ on ${field}`);
+  }
+  assert.match(agent.description, /^Clipy is an AI screen recorder\./);
+  assert.match(claude.description, /^Clipy is an AI screen recorder\./);
+  assert.equal(read("mcp.json").mcpServers.clipy.url, read(".mcp.json").mcpServers.clipy.url);
+});

@@ -91,7 +91,11 @@ pub(crate) fn chosen_for_take<R: Runtime>(app: &AppHandle<R>, dir: &Path) -> Own
             return clipy;
         }
     }
-    chosen(app)
+    match chosen(app) {
+        // Signed in since: the take still says nothing of it went to Clipy.
+        OwnKey::Ready { recipient, .. } if made_signed_out(dir) && is_clipy(&recipient) => OwnKey::SignedOut,
+        choice => choice,
+    }
 }
 
 fn made_signed_out(_dir: &Path) -> bool {
@@ -136,10 +140,27 @@ pub(crate) fn with_keyterms(
                 token,
                 base_url,
                 keyterms: words,
+                ogg: None,
             }
         }
         other => other,
     }
+}
+
+/// `config` with `pcm` compressed for Clipy, an eighth of the upload: ten
+/// minutes are 2.4 MB instead of 19. As it was for other providers, and when
+/// this FFmpeg has no Opus encoder.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn with_compressed_audio(config: &clipy_local_stt::ProviderConfig, pcm: &[f32]) -> clipy_local_stt::ProviderConfig {
+    let mut config = config.clone();
+    if let clipy_local_stt::ProviderConfig::Clipy { ogg, .. } = &mut config {
+        let samples: Vec<i16> = pcm.iter().map(|x| (x.clamp(-1.0, 1.0) * 32_767.0).round() as i16).collect();
+        match crate::ogg_opus::encode_recording(&samples) {
+            Ok(file) => *ogg = Some(std::sync::Arc::new(file)),
+            Err(error) => tracing::warn!("cloud transcription audio not compressed: {error:#}"),
+        }
+    }
+    config
 }
 
 /// The recipient name of Clipy transcription.
@@ -151,9 +172,8 @@ pub(crate) fn is_clipy(recipient: &Recipient) -> bool {
     recipient.name == CLIPY
 }
 
-/// Clipy transcription for recordings: chosen in Settings (Mac, Windows,
-/// Linux), and the default on Windows and Linux until the user picks a
-/// speech model (`settings::clipy_transcription_on`).
+/// Clipy transcription for recordings: chosen in Settings, or the default
+/// while signed in (`settings::clipy_transcription_on`).
 
 fn clipy_chosen<R: Runtime>(_app: &AppHandle<R>) -> bool {
     false
@@ -202,6 +222,19 @@ pub(crate) fn sent_statement(recipient: &Recipient) -> String {
     }
 }
 
+/// What the recorder calls `recipient`.
+pub(crate) fn service(recipient: &Recipient) -> &str {
+    if is_clipy(recipient) {
+        super::CLIPY_CLOUD
+    } else {
+        &recipient.name
+    }
+}
+
+pub(crate) fn transcriber(recipient: &Recipient) -> super::Transcriber {
+    super::Transcriber::cloud(service(recipient))
+}
+
 /// The status line while a take waits for its provider.
 pub(crate) fn waiting_message(recipient: &Recipient) -> String {
     if is_clipy(recipient) {
@@ -223,6 +256,10 @@ fn sending_message(recipient: &Recipient) -> String {
         recipient.name, recipient.host
     )
 }
+
+/// A piece of a recording that Clipy has not answered by now is not going to
+/// be quick the next time either.
+const PIECE_SLOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Clipy's upload limit is 100 MB, about 54 minutes of the WAV sent. Longer
 /// takes are sent in pieces (`clipy_pieces`).
@@ -265,7 +302,7 @@ pub(crate) fn transcribe<R: Runtime>(
     use clipy_local_edition::transcript as gaps;
     use clipy_local_stt::{CancelToken, SttError};
 
-    use super::{media, status, write_json, DEVICE};
+    use super::{media, take_ahead, transcribing, write_json, Transcriber, DEVICE};
 
     let cancelled = || format!("Local processing cancelled. Saved files remain on this {DEVICE}.");
     // The whole take is sent, so this waits for the seal.
@@ -273,8 +310,12 @@ pub(crate) fn transcribe<R: Runtime>(
         if cancel.load(Ordering::SeqCst) {
             bail!(cancelled());
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(25));
     }
+    // The capture is over and the person is waiting for the words: without
+    // this the audio is decoded at background priority, which took seconds on
+    // a busy Mac.
+    super::native(serde_json::json!({"op": "foreground"}))?;
     let duration_ms = std::fs::read(dir.join("metadata.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -307,33 +348,61 @@ pub(crate) fn transcribe<R: Runtime>(
     // read from the screen stay on this computer, as that setting promises.
     let config = with_keyterms(config, crate::transcription_dictionary::saved_prompt_words());
 
-    status(
-        app,
-        dir,
-        "transcribing",
-        "Preparing audio for transcription",
-    )?;
-    let Some(pcm) = media::extract_pcm(video, &dir.join("cancelled"))? else {
-        return finish(transcript, gaps::NO_AUDIO_GAP, duration_ms);
-    };
+    let started = std::time::Instant::now();
+    let by = transcriber(&recipient);
+    // What was transcribed while the take recorded: usually all of it, and
+    // then the file is not even read.
+    transcribing(app, dir, Some(&by), &sending_message(&recipient))?;
+    let rate = media::AUDIO_SAMPLE_RATE;
+    let heard = if is_clipy(&recipient) { take_ahead::finish(dir, cancel) } else { Vec::new() };
+    // The last piece used up its time without an answer: what is missing is
+    // asked for once, not three times more.
+    let slow = started.elapsed() > PIECE_SLOW;
+    let heard_until = heard.last().map_or(0, |piece| piece.range.end);
+    let mut length = (duration_ms * u64::from(rate) / 1000) as usize;
+    let mut left = take_ahead::missing(&heard, length);
+    let mut pcm = Vec::new();
+    if heard.is_empty() || length == 0 || !left.is_empty() {
+        transcribing(app, dir, Some(&by), "Preparing audio for transcription")?;
+        match media::extract_pcm(video, &dir.join("cancelled"))? {
+            Some(samples) => pcm = samples,
+            None if heard.is_empty() => return finish(transcript, gaps::NO_AUDIO_GAP, duration_ms),
+            None => {}
+        }
+        length = pcm.len();
+        left = take_ahead::missing(&heard, length);
+        left.retain_mut(|range| {
+            range.end = range.end.min(length);
+            range.start < range.end
+        });
+    }
     if cancel.load(Ordering::SeqCst) {
         bail!(cancelled());
     }
-    let pcm_ms = pcm.len() as u64 * 1000 / u64::from(media::AUDIO_SAMPLE_RATE);
-    let through_ms = if duration_ms > 0 { duration_ms } else { pcm_ms };
+    let sound_ms = samples_ms(length.max(heard_until), rate);
+    let through_ms = if duration_ms > 0 { duration_ms } else { sound_ms };
     // Clipy takes at most `CLIPY_MAX_MS` a request, so a longer take goes in
     // pieces, cut at a quiet moment, and the transcripts are joined. Other
     // providers take the whole take (they split it themselves where needed).
-    let pieces = if is_clipy(&recipient) {
-        clipy_pieces(&pcm, media::AUDIO_SAMPLE_RATE as usize)
+    let pieces: Vec<(usize, usize)> = if is_clipy(&recipient) {
+        left.into_iter()
+            .flat_map(|range| {
+                let from = range.start;
+                clipy_pieces(&pcm[range], rate as usize).into_iter().map(move |(start, end)| (from + start, from + end))
+            })
+            .collect()
     } else {
         vec![(0, pcm.len())]
     };
+    let ahead_ms = samples_ms(heard.iter().map(|piece| piece.range.len()).sum(), rate);
 
-    // Recorded before any audio leaves the computer.
-    before_send(&recipient)?;
-    status(app, dir, "transcribing", &sending_message(&recipient))?;
+    if !pieces.is_empty() {
+        // Recorded before any audio leaves the computer.
+        before_send(&recipient)?;
+        transcribing(app, dir, Some(&by), &sending_message(&recipient))?;
+    }
 
+    let prepared = started.elapsed();
     // The providers poll a CancelToken; the job is cancelled through an
     // AtomicBool. A watcher on a scoped thread joins the two.
     let token = CancelToken::new();
@@ -350,18 +419,20 @@ pub(crate) fn transcribe<R: Runtime>(
         });
         // Clipy cloud is asked again after a dropped connection, a timeout
         // or a server error, before the take fails with Retry.
-        let waits: &[Duration] = if is_clipy(&recipient) { &CLIPY_RETRY_WAITS } else { &[] };
-        let mut done = Vec::with_capacity(pieces.len());
+        let waits: &[Duration] = if is_clipy(&recipient) && !slow { &CLIPY_RETRY_WAITS } else { &[] };
+        let mut done: Vec<_> =
+            heard.into_iter().map(|piece| (samples_ms(piece.range.start, rate), piece.words)).collect();
         let mut failed = None;
         for (index, &(start, end)) in pieces.iter().enumerate() {
             if pieces.len() > 1 {
-                let _ = status(
+                let _ = transcribing(
                     app,
                     dir,
-                    "transcribing",
+                    Some(&by),
                     &format!("{} (part {} of {})", sending_message(&recipient), index + 1, pieces.len()),
                 );
             }
+            let config = with_compressed_audio(&config, &pcm[start..end]);
             let piece = clipy_local_stt::transcribe_with_provider_retrying(
                 &pcm[start..end],
                 &config,
@@ -369,16 +440,17 @@ pub(crate) fn transcribe<R: Runtime>(
                 waits,
                 |attempt, error| {
                     tracing::warn!(attempt, "cloud transcription failed, trying again: {error}");
-                    let _ = status(
+                    let again = Transcriber::Cloud { service: service(&recipient).into(), retrying: true };
+                    let _ = transcribing(
                         app,
                         dir,
-                        "transcribing",
+                        Some(&again),
                         &format!("Clipy did not answer, trying again ({attempt} of {})", waits.len() + 1),
                     );
                 },
             );
             match piece {
-                Ok(piece) => done.push((samples_ms(start, media::AUDIO_SAMPLE_RATE), piece)),
+                Ok(piece) => done.push((samples_ms(start, rate), piece)),
                 Err(error) => {
                     failed = Some(error);
                     break;
@@ -388,10 +460,22 @@ pub(crate) fn transcribe<R: Runtime>(
         finished.store(true, Ordering::SeqCst);
         match failed {
             Some(error) => Err(error),
-            None => Ok(join_pieces(done)),
+            None => {
+                done.sort_by_key(|(at, _)| *at);
+                Ok(join_pieces(done))
+            }
         }
     });
     drop(pcm);
+    // How long each part took, for "why was this one slow".
+    tracing::info!(
+        audio_seconds = sound_ms / 1000,
+        ahead_seconds = ahead_ms / 1000,
+        audio_ms = prepared.as_millis() as u64,
+        cloud_ms = (started.elapsed() - prepared).as_millis() as u64,
+        ok = result.is_ok(),
+        "cloud transcription finished"
+    );
 
     match result {
         Ok(result) => {
@@ -440,18 +524,7 @@ fn clipy_pieces(pcm: &[f32], rate: usize) -> Vec<(usize, usize)> {
     let mut start = 0;
     while pcm.len() - start > piece {
         let limit = start + piece;
-        let from = limit - search;
-        let mut cut = limit;
-        let mut quietest = f32::INFINITY;
-        let mut at = from;
-        while at + window <= limit {
-            let energy: f32 = pcm[at..at + window].iter().map(|x| x * x).sum();
-            if energy < quietest {
-                quietest = energy;
-                cut = at + window / 2;
-            }
-            at += window;
-        }
+        let cut = super::take_ahead::quietest(pcm, limit - search..limit, window);
         pieces.push((start, cut));
         start = cut;
     }
@@ -554,6 +627,22 @@ mod tests {
         assert_eq!(joined.gaps[0].start_ms, 62_000);
         assert_eq!(joined.language.as_deref(), Some("en"));
         assert_eq!(joined.engine, "clipy");
+    }
+
+    #[test]
+    fn the_recorder_is_told_who_transcribes() {
+        let by = |name: &str| {
+            let recipient = Recipient { name: name.into(), host: "x".into() };
+            serde_json::to_value(transcriber(&recipient)).unwrap()
+        };
+        // The shape `desktop/src/lib/localStage.ts` reads.
+        assert_eq!(by(CLIPY), serde_json::json!({"by": "cloud", "service": "Clipy cloud", "retrying": false}));
+        assert_eq!(by("Groq")["service"], "Groq");
+        let here = |instead_of: Option<&str>| {
+            serde_json::to_value(super::super::Transcriber::Device { instead_of: instead_of.map(Into::into) }).unwrap()
+        };
+        assert_eq!(here(None), serde_json::json!({"by": "device"}));
+        assert_eq!(here(Some("Clipy cloud")), serde_json::json!({"by": "device", "instead_of": "Clipy cloud"}));
     }
 
     #[test]

@@ -91,7 +91,8 @@ describe("platform words", () => {
     expect(en.settings.transcription.moreWindows).toContain("{device}");
     expect(en.modelNotice.downloadingBodyWindows).toContain("{device}");
     expect(en.modelNotice.finishedWindows).toContain("{device}");
-    expect(en.local.preferences.transcription.windowsSubtitle).toContain("{device}");
+    // Short enough to need no name for the device, so it may not say "PC" either.
+    expect(en.local.preferences.transcription.windowsSubtitle).not.toMatch(/\bPC\b/);
   });
 });
 

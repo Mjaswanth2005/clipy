@@ -8,6 +8,7 @@ import {
   actDismiss,
   actFinishWithAi,
   actOpenRun,
+  actSendResult,
   actStop,
   actTaskName,
   type ActCard as Card,
@@ -168,6 +169,7 @@ function Ended({ card }: { card: Extract<Card, { kind: "ended" }> }) {
   const format = useFormatter();
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sent, setSent] = useState(false);
   const over = useRef(false);
   useEffect(() => {
     let timer = 0;
@@ -194,8 +196,11 @@ function Ended({ card }: { card: Extract<Card, { kind: "ended" }> }) {
       .catch((err) => setError(errorText(err)))
       .finally(() => setOpening(false));
   };
+  const isSent = sent || card.sending === "always";
   // "Stopped" needs no second line that says so again.
-  const summary = card.how === "stopped" ? "" : card.summary || (card.how === "failed" ? t("failedFallback") : "");
+  const script = card.script;
+  const passed = script.filter((step) => step.outcome === "passed").length;
+  const summary = script.length > 0 && (card.how === "done" || card.how === "someFailed") ? t("script.passedOf", { passed, count: script.length }) : card.how === "stopped" ? "" : card.summary || (card.how === "failed" ? t("failedFallback") : "");
   const again = card.againAtMs === null ? null : new Date(card.againAtMs);
   const today = again?.toDateString() === new Date().toDateString();
   // Clipy Local has no Generate tab to make a guide with.
@@ -210,7 +215,22 @@ function Ended({ card }: { card: Extract<Card, { kind: "ended" }> }) {
         </p>
       )}
       {card.note && <p className="text-[12px] leading-4 text-white/70">{card.note}</p>}
-      {!card.recording && card.steps.length > 0 && (
+      {passed < script.length && (
+        <ol className="act-steps">
+          {script
+            .filter((step) => step.outcome !== "passed")
+            .map((step) => (
+              <li key={step.n}>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{`${step.n}. ${step.step}`}</span>
+                  {step.note && step.outcome !== "not_run" && <span className="block text-white/55 [overflow-wrap:anywhere]">{step.note}</span>}
+                </span>
+                <span className={step.outcome === "failed" ? "shrink-0 text-[#ffb199]" : "shrink-0 text-white/55"}>{t(`script.${step.outcome}`)}</span>
+              </li>
+            ))}
+        </ol>
+      )}
+      {!card.recording && script.length === 0 && card.steps.length > 0 && (
         <ol className="act-steps">
           {card.steps.map((step) => (
             <li key={step.n}>
@@ -226,7 +246,7 @@ function Ended({ card }: { card: Extract<Card, { kind: "ended" }> }) {
       {error && <p role="alert" className="text-[12px] leading-4 text-[#ffb199]">{error}</p>}
       <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
         <span className="min-w-0 flex-1 text-[11px] text-white/60">
-          {card.how !== "taught" && card.how !== "notTaught" && t("steps", { count: card.steps.length })}
+          {card.how !== "taught" && card.how !== "notTaught" && script.length === 0 && t("steps", { count: card.steps.length })}
         </span>
         <Action onClick={() => void actDismiss()}>{t("close")}</Action>
         {guide && (
@@ -237,6 +257,11 @@ function Ended({ card }: { card: Extract<Card, { kind: "ended" }> }) {
         {card.saving === "offer" && (
           <Action onClick={() => start(actTaskName)} disabled={opening}>
             {t("saveToRepeat")}
+          </Action>
+        )}
+        {card.sending !== "no" && (
+          <Action onClick={() => start(() => actSendResult(isSent).then(() => setSent(true)))} disabled={opening}>
+            {isSent ? t("openPage") : t("send")}
           </Action>
         )}
         {card.finish && (

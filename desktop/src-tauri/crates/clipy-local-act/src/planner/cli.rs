@@ -21,6 +21,13 @@ use super::{at, Message, PlanError, Reply, Role, Short, Sink};
 use crate::config::find_program;
 use crate::picture::to_send;
 
+/// The quickest over a whole task (`examples/time_do`, December 2026). Haiku
+/// thinks longer before each answer and gets more wrong. An alias, so that it
+/// goes along with what `claude` calls that.
+const FAST_CLAUDE: &str = "sonnet";
+/// For a task that the quick one does not get done.
+const STRONGER_CLAUDE: &str = "opus";
+
 /// Everything in `codex` that is or brings a tool. Which of them a version
 /// knows is asked, because it refuses names that it does not know.
 const CODEX_TOOLS: &[&str] = &[
@@ -74,6 +81,8 @@ pub(super) struct Model {
     pub name: String,
     pub listed: bool,
     pub least_effort: Option<String>,
+    /// How fast a service Codex itself uses for it when nobody chose one.
+    pub tier: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +94,9 @@ pub(super) enum Tool {
 pub(crate) struct Cli {
     tool: Tool,
     program: PathBuf,
+    /// None: the quick one.
     model: Option<String>,
+    slower: bool,
     system: String,
     /// Empty, for the process to sit in, and gone after the run.
     dir: Arc<tempfile::TempDir>,
@@ -173,6 +184,12 @@ impl Cli {
         Cli::new(Tool::Codex, path, model, system)
     }
 
+    /// Codex at its standard speed, for less of the plan.
+    pub fn slower(mut self, slower: bool) -> Cli {
+        self.slower = slower;
+        self
+    }
+
     fn new(
         tool: Tool,
         path: Option<&Path>,
@@ -199,6 +216,7 @@ impl Cli {
             tool,
             program,
             model,
+            slower: false,
             system,
             dir: Arc::new(dir),
             ready: None,
@@ -221,10 +239,22 @@ impl Cli {
         }
     }
 
+    /// Goes on with a stronger model of the same plan. False: there is none,
+    /// or the person chose this one.
+    pub fn stronger(&mut self) -> bool {
+        if self.tool != Tool::Claude || self.model.is_some() {
+            return false;
+        }
+        self.model = Some(STRONGER_CLAUDE.into());
+        self.ready = None;
+        true
+    }
+
     fn codex_turn(&self) -> Codex {
         Codex {
             program: self.program.clone(),
             model: self.model.clone(),
+            slower: self.slower,
             system: self.system.clone(),
             dir: Arc::clone(&self.dir),
             known: Arc::clone(&self.known),
@@ -254,9 +284,9 @@ impl Cli {
         .map(String::from)
         .to_vec();
         args.push(self.dir.path().join("system.txt").display().to_string());
-        if let Some(model) = &self.model {
-            args.extend(["--model".into(), model.clone()]);
-        }
+        // Without a name it would be the plan's own, which is a slow one.
+        let model = self.model.as_deref().unwrap_or(FAST_CLAUDE);
+        args.extend(["--model".into(), model.into()]);
         start(&self.program, &args, self.dir.path())
     }
 
@@ -467,6 +497,7 @@ async fn claude(mut running: Running, line: String, sink: Sink) -> Result<(), Pl
 struct Codex {
     program: PathBuf,
     model: Option<String>,
+    slower: bool,
     system: String,
     dir: Arc<tempfile::TempDir>,
     known: Arc<OnceCell<Known>>,
@@ -481,7 +512,9 @@ impl Codex {
         let up = match self.known().await {
             Ok(known) => {
                 let model = self.model.clone();
-                Session::open(&self.program, self.dir.path(), known, model, &self.system).await
+                let dir = self.dir.path();
+                let ask = (model, self.slower);
+                Session::open(&self.program, dir, known, ask, &self.system).await
             }
             Err(_) => None,
         };
@@ -571,6 +604,7 @@ impl Codex {
                 name: model["slug"].as_str()?.to_string(),
                 listed: model["visibility"] == "list",
                 // From the least to the most.
+                tier: model["default_service_tier"].as_str().map(String::from),
                 least_effort: model["supported_reasoning_levels"][0]["effort"]
                     .as_str()
                     .map(String::from),
@@ -719,6 +753,29 @@ sleep 30"##
         assert!(sent.contains("[You answered:]\\npress #1\\n\\n[Now:]\\nthe window"));
         let args = std::fs::read_to_string(path.with_extension("args")).unwrap();
         assert!(args.contains("--tools\n\n--strict-mcp-config\n--setting-sources\n\n"));
+        assert!(args.ends_with("--model\nsonnet\n"), "the quick one");
+    }
+
+    #[tokio::test]
+    async fn claude_goes_on_with_a_stronger_model_unless_one_was_chosen() {
+        let (_dir, path) = tool(&format!(
+            r##"read -r line; printf '%s\n' "$@" | tail -1 >> "$0.models"
+{INIT}
+echo '{{"type":"result","is_error":false,"result":"press #1"}}'"##
+        ));
+        for (chosen, models) in [(None, "sonnet\nopus\n"), (Some("haiku"), "haiku\nhaiku\n")] {
+            let _ = std::fs::remove_file(path.with_extension("models"));
+            let chosen = chosen.map(String::from);
+            let mut cli = Cli::claude(Some(&path), chosen.clone(), String::new()).unwrap();
+            collect(cli.ask(ask())).await.unwrap();
+            // One that is up already is for the model before.
+            cli.warm();
+            assert_eq!(cli.stronger(), chosen.is_none());
+            assert!(!cli.stronger());
+            collect(cli.ask(ask())).await.unwrap();
+            let asked = std::fs::read_to_string(path.with_extension("models")).unwrap();
+            assert_eq!(asked, models);
+        }
     }
 
     #[tokio::test]

@@ -108,7 +108,7 @@ pub(crate) enum Confirmed {
 
 /// Where the time went, in milliseconds. The first three belong to a turn and
 /// stand on a line of their own after its steps, the others to a step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StepTiming {
     /// Reading the window before asking the model.
@@ -122,6 +122,12 @@ pub(crate) struct StepTiming {
     /// The model's whole answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think_ms: Option<u64>,
+    /// Who answered, where a service passes the question on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    /// The number of the answer there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_id: Option<String>,
     /// Reading the target again right before acting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_ms: Option<u64>,
@@ -259,6 +265,17 @@ impl Folder {
         };
         if self.write("run.json.tmp", &json).is_ok() {
             let _ = std::fs::rename(self.dir.join("run.json.tmp"), self.dir.join("run.json"));
+        }
+    }
+
+    /// What came of a test script, as `clipy qa` writes it.
+    pub fn results(&self, results: &serde_json::Value) {
+        let Ok(json) = serde_json::to_vec_pretty(results) else {
+            return;
+        };
+        if self.write("results.json.tmp", &json).is_ok() {
+            let to = self.dir.join("results.json");
+            let _ = std::fs::rename(self.dir.join("results.json.tmp"), to);
         }
     }
 

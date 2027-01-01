@@ -11,8 +11,10 @@ use crate::config::{Mode, WindowRef};
 use crate::driver::{Client, DriverError, Reply};
 use crate::folder::one_line;
 use crate::instant::NOTCH;
+use crate::logins::Watched;
 use crate::look::{bounds, Look, Marks, Window};
 use crate::picture::Pixels;
+use crate::share::Names;
 use crate::sites::{plain, site};
 
 /// What an app is called on the disk. A Mac translates the names it shows
@@ -165,6 +167,13 @@ pub(crate) struct Desk {
     /// Open through the system, not the driver.
     system: bool,
     marks: Marks,
+    /// Passwords typed in this run.
+    pub watched: Vec<Watched>,
+    /// A window showed one of them.
+    pub showed: bool,
+    /// The usernames of saved logins, and whether a window showed one.
+    pub names: Names,
+    pub named: bool,
     /// The window worked in, and below it the ones it opened over.
     stack: Vec<Window>,
     /// Every window seen so far. A new one of the same app is a dialog.
@@ -192,6 +201,10 @@ impl Desk {
             foreground: mode == Mode::Drive,
             system,
             marks: Marks::default(),
+            watched: Vec::new(),
+            showed: false,
+            names: Names::default(),
+            named: false,
             stack: Vec::new(),
             known: Vec::new(),
         }
@@ -338,7 +351,12 @@ impl Desk {
                           "timeout_ms": READ_BUDGET.as_millis() as u64});
         let Reply { data, image } = self.client.call("get_window_state", args).await?;
         let over = self.stack.len() > 1;
-        Ok(Look::read(window, over, &data, image, &mut self.marks))
+        let mut look = Look::read(window, over, &data, image, &mut self.marks);
+        self.showed |= look.hide(&self.watched);
+        self.named = self.named
+            || look.words().any(|w| self.names.stand_in(w))
+            || look.url.as_deref().is_some_and(|w| self.names.stand_in(w));
+        Ok(look)
     }
 
     /// A small picture, only to compare. It does not touch what was read.

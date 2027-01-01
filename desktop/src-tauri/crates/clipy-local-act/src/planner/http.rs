@@ -28,6 +28,21 @@ const USED_UP: &[&str] = &[
     "spend_limit_reached",
     "usage_limit_reached",
 ];
+/// DeepSeek V4.1 Flash. OpenRouter has services that run it several times as
+/// fast as the others, and tries those first only when it is asked to.
+pub const DEEPSEEK: &str = "deepseek/deepseek-v4.1-flash-1214";
+/// American companies that keep nothing, by OpenRouter's lists of December
+/// 2026. The same ones as Benson's quick pick, and DeepSeek is not among them.
+const QUICK_SERVICES: &[&str] = &[
+    "fireworks",
+    "baseten",
+    "inference-net",
+    "modal",
+    "morph",
+    "together",
+];
+/// It thinks a little before it answers, and that counts too.
+const QUICK_TOKENS: u32 = 16_384;
 /// Twelve command lines are far shorter. Reasoning models spend most of it.
 const MAX_TOKENS: u32 = 4096;
 /// One answer, or one line of a stream.
@@ -48,6 +63,8 @@ pub(crate) struct Http {
     model: String,
     system: String,
     pub vision: bool,
+    /// The quick pick at OpenRouter, on its fastest services.
+    quick: bool,
     /// Learned from a refusal, so that it costs one request per run at most.
     form: std::sync::Arc<std::sync::Mutex<Form>>,
     /// The last time a connection was used.
@@ -114,10 +131,12 @@ impl Http {
         for (name, value) in &config.headers {
             header(&mut headers, name, value)?;
         }
+        let url = endpoint(&config.base_url, "chat/completions")?;
         Ok(Http {
             client: client()?,
             api: Api::OpenAi,
-            url: endpoint(&config.base_url, "chat/completions")?,
+            quick: url.host_str() == Some("openrouter.ai") && config.model == DEEPSEEK,
+            url,
             headers,
             model: config.model.clone(),
             system,
@@ -136,6 +155,7 @@ impl Http {
         Ok(Http {
             client: client()?,
             api: Api::Anthropic,
+            quick: false,
             url: endpoint(base, "v1/messages")?,
             headers,
             model: config.model.clone(),
@@ -176,6 +196,14 @@ impl Http {
                 } else {
                     body["max_tokens"] = json!(MAX_TOKENS);
                     body["temperature"] = json!(0);
+                }
+                if self.quick {
+                    body["max_tokens"] = json!(QUICK_TOKENS);
+                    body["reasoning_effort"] = json!("low");
+                    body["service_tier"] = json!("ultrafast");
+                    // A `sort` would lead away from the fastest one.
+                    body["provider"] =
+                        json!({"zdr": true, "data_collection": "deny", "only": QUICK_SERVICES});
                 }
                 body
             }
@@ -218,8 +246,8 @@ impl Http {
                 .json(&self.body(messages, form))
         };
         let first = request(form);
-        let second =
-            (self.api == Api::OpenAi && !form.reasoning).then(|| request(Form { reasoning: true }));
+        let second = (self.api == Api::OpenAi && !form.reasoning && !self.quick)
+            .then(|| request(Form { reasoning: true }));
         let (api, learned) = (self.api, self.form.clone());
         Reply::spawn(true, move |sink| async move {
             let mut response = send(first).await?;
@@ -381,6 +409,10 @@ impl Events {
             sink.short(short(error["code"].as_u64().unwrap_or(0), error));
             return Err(PlanError("The model provider reported an error.".into()));
         }
+        if self.api == Api::OpenAi {
+            let said = |key: &str| event[key].as_str();
+            sink.served([said("provider"), said("service_tier"), said("id")]);
+        }
         let (text, reason) = match self.api {
             Api::OpenAi => {
                 let choice = &event["choices"][0];
@@ -512,6 +544,44 @@ mod tests {
             .to_lowercase()
             .contains("authorization: bearer sk-test-key"));
         assert!(seen[0].contains("data:image/png;base64,AQID"));
+    }
+
+    #[tokio::test]
+    async fn the_quick_pick_asks_for_the_fastest_private_service() {
+        let http = |url: &str, model: &str| {
+            Http::openai(&ProviderConfig::new(url, model), true, "rules".into()).unwrap()
+        };
+        let router = "https://openrouter.ai/api/v1";
+        let body = http(router, DEEPSEEK).body(&ask(), Form::default());
+        assert_eq!(body["service_tier"], "ultrafast");
+        assert_eq!(body["reasoning_effort"], "low");
+        let provider = &body["provider"];
+        assert_eq!(provider["zdr"], true);
+        assert_eq!(provider["data_collection"], "deny");
+        assert_eq!(provider["only"], json!(QUICK_SERVICES));
+        assert!(provider["sort"].is_null());
+        for (url, model) in [
+            (router, "openai/gpt-4.1-mini"),
+            ("http://localhost:1234/v1", DEEPSEEK),
+        ] {
+            let body = http(url, model).body(&ask(), Form::default());
+            assert!(body["provider"].is_null() && body["service_tier"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_says_who_gave_it() {
+        let (url, _) = serve(vec![sse(&[
+            r#"{"id":"gen-1","provider":"Fireworks","choices":[{"delta":{"content":"clear"}}]}"#,
+            r#"{"provider":"Fireworks","service_tier":"ultrafast","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ])])
+        .await;
+        let mut http = Http::openai(&ProviderConfig::new(url, "m"), true, "rules".into()).unwrap();
+        let mut reply = http.ask(&ask());
+        while reply.next().await.is_some() {}
+        let (by, id) = reply.served();
+        assert_eq!(by.unwrap(), "Fireworks, ultrafast");
+        assert_eq!(id.unwrap(), "gen-1");
     }
 
     #[tokio::test]

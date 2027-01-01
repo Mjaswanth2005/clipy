@@ -15,7 +15,7 @@ import {
   type TipCopyInput,
 } from "../tips/tipKeys";
 import "../tips/tips.css";
-import { Icon, SectionTitle, SettingRow, type IconName } from "./ui";
+import { HelpLine, Icon, SectionTitle, SettingRow, type IconName } from "./ui";
 
 const PILL =
   "shrink-0 rounded-full border border-strong px-3.5 py-1.5 text-[13px] font-semibold text-ink-text transition-colors hover:border-flash-500/50 hover:bg-flash-500/10 hover:text-flash-600";
@@ -56,12 +56,12 @@ export function ShowTab({ onShortcuts }: { onShortcuts: () => void }) {
 
   if (error && !talk) return <p role="alert" className="px-5 pt-5 text-[13px] text-flash-600">{error}</p>;
   if (!talk) return null;
-  if (!talk.showSupported) return <p className="px-5 pt-5 text-[14px] leading-relaxed text-ink-secondary">{t("unsupported")}</p>;
+  if (!talk.showSupported) return <HelpLine className="px-5 pt-5 text-ink-secondary" text={t("unsupported")} more={t("moreUnsupported")} />;
   const keyName = (key: string) => (hasKey(key) ? inlineKeyLabel(key, talk.platform, desktopT) : t("noKey"));
 
   return (
     <>
-      <p className="px-5 pt-5 text-[14px] leading-relaxed text-ink-secondary">{t("intro")}</p>
+      <HelpLine className="px-5 pt-5 text-ink-secondary" text={t("intro")} more={t("moreIntro")} />
       <Lesson talk={talk} />
 
       <SectionTitle>{t("sayings.title")}</SectionTitle>

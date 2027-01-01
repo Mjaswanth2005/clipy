@@ -8,7 +8,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use clipy_local_act::{open_ahead, start, ActConfig, ActEvent, Mode, Outcome, WindowRef};
+use clipy_local_act::{
+    open_ahead, start, ActConfig, ActEvent, Mode, Outcome, Unsaveable, WindowRef,
+};
 use common::{collect, control, steps, window, Screen};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard};
@@ -121,6 +123,20 @@ fn file(dir: &Path, name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap()
 }
 
+/// Checking what came of a step does not do it a second time.
+#[tokio::test]
+async fn a_script_turns_the_volume_once() {
+    let computer = Computer::new("Notes", "Shopping").await;
+    let words =
+        "1. Turn the volume up. Expected: the sound is louder\n2. Verify that \"Next\" is shown";
+    let config = computer.config(Mode::Background, &["pass \"Next\""]);
+    let script = clipy_local_act::script(words).unwrap();
+    let (handle, mut events) = clipy_local_act::run_script(script, config);
+    let seen = collect(&handle, &mut events, None).await;
+    assert_eq!(finished(&seen).1, "All 2 steps passed.");
+    assert_eq!(computer.read("volume"), "0.50");
+}
+
 #[tokio::test]
 async fn the_volume_is_turned_without_a_driver_or_a_model() {
     let computer = Computer::new("Notes", "Shopping").await;
@@ -131,7 +147,17 @@ async fn the_volume_is_turned_without_a_driver_or_a_model() {
     let seen = computer.run("Turn the volume up.", config).await;
     assert_eq!(finished(&seen), done("Volume 50%."));
     assert_eq!(steps(&seen), ["volume done"]);
-    assert_eq!(seen.len(), 3);
+    // It says that this cannot be saved, and nothing else.
+    let why = |e: &ActEvent| {
+        matches!(
+            e,
+            ActEvent::Repeatable {
+                why: Some(Unsaveable::Dial),
+                ..
+            }
+        )
+    };
+    assert!(seen.len() == 4 && seen.iter().any(why));
     assert_eq!(computer.read("volume"), "0.50");
     // The run is on record like any other.
     let Some(ActEvent::Finished { run_dir, .. }) = seen.last() else {

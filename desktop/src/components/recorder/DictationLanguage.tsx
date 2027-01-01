@@ -63,12 +63,13 @@ export function DictationLanguage() {
   const device = settings.device ? languageName(settings.device, uiLocale) : null;
   const automatic = device ? t("auto", { language: device }) : t("autoUnknown");
   const names = languages.map((id) => languageName(id, uiLocale));
+  const englishOnly = languages.length === 1 && languages[0] === "en";
   const subtitle =
     names.length === 0
       ? device
         ? t("subtitleAuto", { language: device })
         : t("subtitleAutoUnknown")
-      : languages.length === 1 && languages[0] === "en"
+      : englishOnly
         ? t("subtitleEnglish")
         : t("subtitlePicked", { languages: new Intl.ListFormat(uiLocale).format(names) });
 
@@ -77,7 +78,7 @@ export function DictationLanguage() {
       <SettingRow
         title={t("title")}
         subtitle={subtitle}
-        more={names.length > 1 ? t("moreSeveral") : undefined}
+        more={names.length > 1 ? t("moreSeveral") : englishOnly ? t("moreEnglish") : undefined}
         trailing={
           <button
             type="button"

@@ -95,6 +95,10 @@ impl Args {
         self.peek().filter(|t| !t.quoted).map(|t| t.text.as_str())
     }
 
+    fn is_text(&self) -> bool {
+        self.peek().is_some_and(|t| t.quoted)
+    }
+
     fn is_mark(&self) -> bool {
         self.word().is_some_and(|w| w.starts_with('#'))
     }
@@ -208,6 +212,10 @@ fn command(line: &str) -> Result<Command, String> {
         .text;
     let mut args = Args(tokens);
     let command = match verb.as_str() {
+        "press" | "click" if args.is_text() => Command::Named {
+            name: args.text("a name")?,
+            text: None,
+        },
         "press" => Command::Press {
             element: args.mark()?,
         },
@@ -241,6 +249,13 @@ fn command(line: &str) -> Result<Command, String> {
                 count: count.unwrap_or(1),
             }
         }
+        "type" if args.word() == Some("in") => {
+            args.0.next();
+            Command::Named {
+                name: args.text("a name")?,
+                text: Some(args.text("the text")?),
+            }
+        }
         "type" => Command::Type {
             element: args.is_mark().then(|| args.mark()).transpose()?,
             text: args.text("the text")?,
@@ -272,6 +287,7 @@ fn command(line: &str) -> Result<Command, String> {
         "wait" => Command::Wait {
             ms: args.int("MS", 0, MAX_WAIT_MS as i32)? as u32,
         },
+        "picture" => Command::Picture,
         "say" => Command::Say {
             text: args.text("the words")?,
         },
@@ -284,6 +300,15 @@ fn command(line: &str) -> Result<Command, String> {
         },
         "ask" => Command::Ask {
             question: args.text("a question")?,
+        },
+        "pass" => Command::Pass {
+            words: match args.peek() {
+                None => String::new(),
+                Some(_) => args.text("the words that show it")?,
+            },
+        },
+        "fail" => Command::Fail {
+            why: args.text("what is there instead")?,
         },
         "point" => {
             let place = if args.is_mark() {
@@ -397,7 +422,13 @@ impl Stream {
         self.count += 1;
         match &parsed {
             Ok(command) => {
-                self.ended = matches!(command, Command::Done { .. } | Command::Ask { .. })
+                self.ended = matches!(
+                    command,
+                    Command::Done { .. }
+                        | Command::Ask { .. }
+                        | Command::Pass { .. }
+                        | Command::Fail { .. }
+                )
             }
             Err(_) => self.broken = true,
         }
@@ -440,6 +471,8 @@ mod tests {
             "key +",
             "key ctrl++",
             "key f12",
+            "press \"Save settings\"",
+            "type in \"Note\" \"Checked by phone\"",
             "scroll 5 6 0 -240",
             "drag 1 2 3 4",
             "open \"Text Editor\"",
@@ -474,7 +507,10 @@ mod tests {
             "press #",
             "press #123456",
             "press #1 #2",
-            "press \"#1\"",
+            "press \"\"",
+            "press \"Save\" \"now\"",
+            "type in \"Note\"",
+            "type in Note \"text\"",
             "click 1",
             "click -1 2",
             "click 1.5 2",

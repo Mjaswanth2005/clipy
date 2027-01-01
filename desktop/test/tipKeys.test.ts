@@ -29,6 +29,13 @@ function messageAt(path: string): unknown {
   return path.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], englishDesktop);
 }
 
+describe("default hotkeys", () => {
+  it("leaves Ctrl+Shift+V to Linux terminals, which paste with it", () => {
+    expect(defaultHotkeys("linux").clipboard).toBe("Control+Alt+KeyV");
+    expect(defaultHotkeys("windows").clipboard).toBe("Control+Shift+KeyV");
+  });
+});
+
 describe("talk key labels", () => {
   it("uses the Shortcuts editor's names", () => {
     expect(shortcutsKeyLabel("option", "mac", t)).toBe("⌥");
@@ -36,6 +43,9 @@ describe("talk key labels", () => {
     expect(shortcutsKeyLabel("right_shift", "windows", t)).toBe("Right Shift");
     expect(shortcutsKeyLabel("right_control", "linux", t)).toBe("Right Ctrl");
     expect(shortcutsKeyLabel("control", "windows", t)).toBe("Ctrl");
+    expect(shortcutsKeyLabel("ctrl_win", "windows", t)).toBe("Ctrl+Win");
+    expect(inlineKeyLabel("alt_win", "windows", t)).toBe("Alt+Win");
+    expect(talkKeycap("alt_win", "windows", t)).toEqual({ main: "Alt+Win", sub: null, wide: true });
     expect(shortcutsKeyLabel("f13", "windows", t)).toBe("F13");
     expect(shortcutsKeyLabel("off", "linux", t)).toBe("");
   });
@@ -86,6 +96,10 @@ describe("copy variants", () => {
     expect(tipBodyKey(tip({ id: "dictateIntro", dictateKey: "off" }), ON)).toBe("dictateIntro.bodyOff");
     expect(tipBodyKey(tip({ id: "doKey", doKey: "Ctrl+Shift+KeyD" }), ON)).toBe("doKey.body");
     expect(tipBodyKey(tip({ id: "doKey", doKey: "off" }), ON)).toBe("doKey.bodyOff");
+    expect(tipBodyKey(tip({ id: "talkKeys", showKey: "alt_win", dictateKey: "ctrl_win" }), ON)).toBe("talkKeys.body");
+    expect(tipBodyKey(tip({ id: "talkKeys", showKey: "off" }), ON)).toBe("talkKeys.bodyTalk");
+    expect(tipBodyKey(tip({ id: "talkKeys", dictateKey: "off" }), ON)).toBe("talkKeys.bodyShow");
+    expect(tipBodyKey(tip({ id: "talkKeys", showKey: "off", dictateKey: "off" }), ON)).toBe("talkKeys.bodyOff");
     expect(tipBodyKey(tip({ id: "clipboardHistory" }), { ...ON, clipboard: "" })).toBe("clipboardHistory.bodyNoShortcut");
     expect(tipBodyKey(tip({ id: "recordStart" }), { ...ON, pause: "" })).toBe("recordStart.bodyNoPause");
     expect(tipBodyKey(tip({ id: "recordDone", action: "openLibrary" }), ON)).toBe("recordDone.body");

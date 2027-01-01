@@ -1,4 +1,4 @@
-import { isCombination } from "../../lib/hotkey";
+import { isCombination, pairKeycaps } from "../../lib/hotkey";
 import type { TipPlatform } from "../tips/tipKeys";
 
 /** One drawn key: its `KeyboardEvent.code` ("Fn" for the Mac's own), its legend and its width in key units. */
@@ -34,20 +34,26 @@ const NAMED: Record<string, string> = {
 
 const MODIFIERS: Record<string, string> = {
   Meta: "MetaLeft",
+  Win: "MetaLeft",
   Control: "ControlLeft",
+  Ctrl: "ControlLeft",
   Alt: "AltLeft",
   Shift: "ShiftLeft",
 };
 
 /**
  * The drawn keys a stored talk key stands for, or null when this keyboard has
- * no such key (F13, or Right Control on a Mac): a picture without the key it
+ * no such key (F13, or Right Control and Ctrl+Win on a Mac): a picture without the key it
  * talks about would only confuse.
  */
 export function drawnKeys(key: string, platform: TipPlatform): string[] | null {
+  const pair = pairKeycaps(key);
+  if (pair && platform === "mac") return null;
   const codes = isCombination(key)
     ? key.split("+").map((part) => MODIFIERS[part] ?? part)
-    : [NAMED[key] ?? key.toUpperCase()];
+    : pair
+      ? pair.map((part) => MODIFIERS[part])
+      : [NAMED[key] ?? key.toUpperCase()];
   const drawn = new Set(rows(platform === "mac").flat().map(([code]) => code));
   return codes.every((code) => drawn.has(code)) ? codes : null;
 }

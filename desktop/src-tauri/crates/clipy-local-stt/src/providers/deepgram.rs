@@ -2,9 +2,14 @@
 //! Also Clipy's hosted transcription, which serves the same `/v1/listen`
 //! with the signed-in Clipy token and runs Deepgram on Clipy's key.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 
-use super::http::{client, request_json_retrying, request_json_retrying_clipy, upload_body};
+use super::http::{
+    client, client_connecting_within, request_json_retrying, request_json_retrying_clipy,
+    upload_body,
+};
 use super::{engine_name, AudioInput};
 use crate::chunking::{group_words_for_language, to_timeline_within, RelativeSegment, TimedWord};
 use crate::error::{ProviderError, Result};
@@ -107,6 +112,22 @@ fn clipy_keyterms(words: &[String]) -> Vec<&str> {
     out
 }
 
+/// How long one request to Clipy may take: the upload at 64 KB a second, the
+/// slowest worth waiting for, and the answer. Cloudflare gives up on an answer
+/// after 125 s, so nothing comes later than that. Without its own limit a
+/// connection that died (Wi-Fi changed, the lid was closed) held a take for
+/// the hour the other providers get.
+fn clipy_timeout(upload_bytes: usize) -> Duration {
+    Duration::from_secs(150 + upload_bytes as u64 / 64_000)
+}
+
+/// Whether the same audio may pass as WAV when Clipy refused it compressed:
+/// it could not be read, or it looked longer or larger than allowed (the
+/// server guesses the length of compressed audio on the high side).
+fn worth_sending_as_wav(status: Option<u16>) -> bool {
+    matches!(status, Some(400 | 402 | 413 | 415 | 422))
+}
+
 /// Clipy's hosted transcription: `base_url` is Clipy's API base (for
 /// example `https://clipy.online`), `token` the signed-in Clipy token. Clipy
 /// picks the model; its error messages are shown as they are.
@@ -114,11 +135,16 @@ fn clipy_keyterms(words: &[String]) -> Vec<&str> {
 /// Always `language=multi`, Nova-3's code-switching mode:
 /// `detect_language` picks one language for the whole take, and a
 /// Hindi-English take came back as a few English words.
+///
+/// `ogg` is the same audio as an Ogg Opus file, sent instead of the WAV: an
+/// eighth of the size, and what Clipy sends its engines for uploaded
+/// recordings too.
 pub(crate) fn transcribe_clipy(
     input: &AudioInput,
     token: &str,
     base_url: &str,
     keyterms: &[String],
+    ogg: Option<&[u8]>,
 ) -> Result<Transcript> {
     let url = join_url(base_url, "api/stt/v1/listen");
     let mut query: Vec<(&str, &str)> = vec![
@@ -132,15 +158,25 @@ pub(crate) fn transcribe_clipy(
             .into_iter()
             .map(|term| ("keyterm", term)),
     );
-    let http = client()?;
-    let raw = request_json_retrying_clipy(input.cancel, || {
-        Ok(http
-            .post(&url)
-            .query(&query)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "audio/wav")
-            .body(upload_body(input.wav(), input.cancel)))
-    })?;
+    let http = client_connecting_within(Duration::from_secs(10))?;
+    let send = |kind: &str, audio: &dyn Fn() -> Vec<u8>| {
+        request_json_retrying_clipy(input.cancel, || {
+            let audio = audio();
+            Ok(http
+                .post(&url)
+                .query(&query)
+                .timeout(clipy_timeout(audio.len()))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", kind)
+                .body(upload_body(audio, input.cancel)))
+        })
+    };
+    let compressed = ogg.map(|ogg| send("audio/ogg", &|| ogg.to_vec()));
+    let raw = match compressed {
+        Some(Ok(raw)) => raw,
+        Some(Err((status, error))) if !worth_sending_as_wav(status) => return Err(error),
+        _ => send("audio/wav", &|| input.wav()).map_err(|(_, error)| error)?,
+    };
     parse(
         raw,
         input,
@@ -150,6 +186,20 @@ pub(crate) fn transcribe_clipy(
 }
 
 const CLIPY_PROVIDER: &str = "Clipy";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_to_clipy_ends_in_minutes_not_an_hour() {
+        // Ten minutes of speech, compressed; then 45 as WAV, the most one
+        // request carries.
+        assert!(clipy_timeout(2_400_000) < Duration::from_secs(200));
+        let largest = clipy_timeout(45 * 60 * 32_000);
+        assert!(largest > Duration::from_secs(900) && largest < Duration::from_secs(1_600));
+    }
+}
 
 fn parse(
     raw: serde_json::Value,

@@ -425,6 +425,24 @@ async fn a_dialog_is_waited_for_and_the_window_under_it_is_left_alone() {
     assert_eq!(screen.acts().len(), 5);
 }
 
+/// The yes was for that time.
+#[tokio::test]
+async fn a_saved_task_asks_each_time_before_it_cancels() {
+    let mut state = buttons(&["Cancel this order"]);
+    state["windows"][0]["content"]["url"] = json!("https://shop.example/a");
+    let (screen, _, task) = saved(state, "press #1").await;
+    // As the app does it: in Auto, and the model would say that it is ordered.
+    let mut config = screen.script(Mode::Background, &[]);
+    (config.auto, config.full_auto) = (true, true);
+    config.reader = Some(clipy_local_act::PlannerConfig::Scripted(vec![
+        "cancel \"order\"".into(),
+    ]));
+    let (handle, mut events) = repeat(&task, vec![], config).unwrap();
+    let seen = collect(&handle, &mut events, Some(false)).await;
+    assert!(seen.iter().any(|e| matches!(e, ActEvent::Confirm { .. })));
+    assert_eq!(screen.acts().len(), 0);
+}
+
 #[tokio::test]
 async fn a_page_of_another_site_is_not_the_same_page() {
     let page = |url: &str| {
@@ -435,8 +453,10 @@ async fn a_page_of_another_site_is_not_the_same_page() {
     let (screen, tasks, task) = saved(page("https://shop.example/a?id=77"), "press #1").await;
     // Only the site is kept.
     let file = std::fs::read_to_string(tasks_file(&screen, &task)).unwrap();
+    // Its name is made up, and can have any digits.
+    let steps = &file[file.find("\"steps\"").unwrap()..];
     assert!(
-        file.contains("\"https://shop.example\"") && !file.contains("77"),
+        steps.contains("\"https://shop.example\"") && !steps.contains("77"),
         "{file}"
     );
     assert_eq!(tasks.list().len(), 1);
@@ -530,12 +550,56 @@ async fn what_has_no_name_cannot_be_saved() {
             assert_eq!(second.1["amount"], first[0].1["amount"], "{line}");
         }
     }
-    // Nothing was done in a preview, and no model was needed for this one.
+    // Nothing was done in a preview.
     let screen = Screen::new(form(0));
     let config = screen.script(Mode::Preview, &["press #2\ndone \"x\""]);
     assert!(repeatable(&run(&screen, config, true).await).is_none());
-    let (handle, mut events) = start("scroll down".into(), screen.script(Mode::Background, &[]));
-    assert!(repeatable(&collect(&handle, &mut events, None).await).is_none());
+}
+
+#[tokio::test]
+async fn what_needed_no_model_is_saved_too() {
+    for (words, tool) in [("click Next", "click"), ("scroll down", "scroll")] {
+        let screen = Screen::new(form(0));
+        let mut state = form(0);
+        // The press is seen to work, so nobody has to look.
+        state["effect"] = json!({"click": "confirmed"});
+        screen.show(state);
+        let (handle, mut events) = start(words.into(), screen.script(Mode::Background, &[]));
+        let seen = collect(&handle, &mut events, None).await;
+        assert!(!seen.iter().any(|e| matches!(e, ActEvent::Thinking)));
+        let draft = repeatable(&seen).unwrap().unwrap();
+        assert_eq!(draft.task, words);
+        let tasks = SavedTasks::new(screen.dir.path().join("tasks"));
+        let task = tasks.save(&draft, words, vec![]).unwrap();
+        let before = screen.acts().len();
+        let seen = again(&screen, &task, &[], None).await;
+        assert_eq!(finished(&seen).0, Outcome::Done, "{words}");
+        assert_eq!(screen.acts()[before].0, tool);
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_saved_says_why() {
+    for (lines, limit, why) in [
+        (vec!["done \"It is on already.\""], 60, Unsaveable::Nothing),
+        (
+            vec!["press #2", "ask \"Which one?\""],
+            60,
+            Unsaveable::Unfinished,
+        ),
+        (
+            vec!["press #2", "press #2", "press #2"],
+            1,
+            Unsaveable::Unfinished,
+        ),
+    ] {
+        let screen = Screen::new(form(0));
+        let mut config = screen.script(Mode::Background, &lines);
+        config.limits.max_actions = limit;
+        let (handle, mut events) = start("Add Ada".into(), config);
+        let seen = collect(&handle, &mut events, Some(true)).await;
+        assert_eq!(repeatable(&seen).unwrap().unwrap_err(), why, "{lines:?}");
+    }
 }
 
 #[tokio::test]

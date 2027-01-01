@@ -55,7 +55,7 @@ export function DictationStyle() {
       ? t("subtitleDefault")
       : t("subtitleStyled", { style: t(`modes.${settings.style}`) });
 
-  const more = !settings.available ? undefined : settings.style === "default" ? t("moreDefault") : t("moreStyled");
+  const more = !settings.available ? t("moreSignIn") : settings.style === "default" ? t("moreDefault") : t("moreStyled");
 
   return (
     <>

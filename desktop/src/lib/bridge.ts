@@ -1,3 +1,4 @@
+import type { CameraKey, EditChange, EditMusic, EditSpan } from "./localEdit";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LOCAL_EDITION } from "./edition";
@@ -667,6 +668,14 @@ export interface LocalRecordingProgressDto {
   /** A ready take whose transcript can be made again once a setting is
    * fixed (the speech model was not downloaded yet): offer Retry. */
   transcript_retry?: boolean;
+  /** What transcribes it right now, while the stage is "transcribing".
+   * Absent when nothing does (no key, signed out, transcription off). */
+  transcriber?:
+    | { by: "cloud"; service: string; retrying?: boolean }
+    /** `instead_of`: the service that could not do it, when one was asked first. */
+    | { by: "device"; instead_of?: string | null }
+    | { by: "download" }
+    | null;
   /** Where this take lives on Clipy after Upload to Clipy. Official app only. */
   cloud?: LocalCloudCopyDto | null;
   /** This take is being uploaded to Clipy right now. Official app only. */
@@ -1104,6 +1113,14 @@ export type DesktopSessionKind = "x11" | "wayland" | "unknown";
 
 export function getDesktopSession(): Promise<DesktopSessionKind> {
   return invoke<DesktopSessionKind>("get_desktop_session").catch(() => "unknown" as const);
+}
+
+/** Which of Clipy's shortcuts work while another app is in front: on Wayland
+ *  only start/stop can, and only where the desktop has a portal for it. */
+export type ShortcutReach = "all" | "record" | "none";
+
+export function getShortcutReach(): Promise<ShortcutReach> {
+  return invoke<ShortcutReach>("get_shortcut_reach").catch(() => "all" as const);
 }
 
 /** Deep probe: whether ScreenCaptureKit will actually serve content. Can be
@@ -1556,13 +1573,15 @@ export function resetShortcuts(): Promise<string> {
 
 // ─── Talk to your agent ─────────────────────────────────────────────────────
 
-/** `off`, a modifier, a function key `f1`..`f20`, or a combination ("Ctrl+KeyD"). Set from Settings → Shortcuts. */
+/** `off`, a modifier, a pair of them on Windows (`ctrl_win`), a function key `f1`..`f20`, or a combination ("Ctrl+KeyD"). Set from Settings → Shortcuts. */
 export type TalkKey =
   | "off"
   | "option"
   | "right_option"
   | "control"
   | "right_control"
+  | "ctrl_win"
+  | "alt_win"
   | "fn"
   | "right_shift"
   | "right_command"
@@ -1573,7 +1592,7 @@ export type TalkKind = "show" | "dictate" | "do";
 /** What macOS does on a Fn press; anything but "nothing" opens over a Fn take. */
 export type FnUsage = "nothing" | "input_source" | "emoji" | "dictation";
 
-/** `app`: `app` opens with the key too. `taken`: some app holds it. `filter_keys`: held long, it turns on Windows' Filter Keys. */
+/** `app`: `app` opens with the key too. `taken`: some app holds it. `filter_keys`: held long, it turns Windows' Filter Keys on or off. */
 export interface TalkKeyClash {
   kind: TalkKind;
   reason: "app" | "taken" | "filter_keys";
@@ -1978,6 +1997,12 @@ export interface ClipyTranscriptionDto {
    * once the user chose, and from older builds.
    */
   modelState?: "none" | "checking" | "ready" | "slow" | null;
+  /**
+   * Clipy cloud is on by default and stays: a speech model on this computer
+   * is only its fallback. False once the user chose, on an install from
+   * before that rule, and absent from older builds.
+   */
+  stays?: boolean;
 }
 
 export interface ClipyRecommendationDto {
@@ -2485,8 +2510,147 @@ export function onLocalRecordingRenamed(
   );
 }
 
-export function showLocalViewer(id: string): Promise<void> {
-  return invoke<void>("show_local_viewer", { id });
+/** Opens a recording's own window; with `edit`, on its edit screen. */
+export function showLocalViewer(id: string, edit = false): Promise<void> {
+  return invoke<void>("show_local_viewer", { id, edit });
+}
+
+/** This window's recording was asked for again, to be edited. */
+export function onLocalViewerEdit(handler: () => void): Promise<UnlistenFn> {
+  return listenIfAvailable<null>("local-viewer:edit", () => handler());
+}
+
+export interface LocalEditDto {
+  durationMs: number;
+  /** How loud each part of the recording is, 0 to 100. Empty without sound. */
+  peaks: number[];
+  silences: EditSpan[];
+  /** A downloaded speech model can find the "um"s. */
+  findsFillers: boolean;
+  /** Why it cannot be added: there is nothing to show, or it is drawn already. */
+  noCaptions: "nothing" | "drawn" | null;
+  noZoom: "nothing" | "drawn" | null;
+  /** Whose model can be told what to cut. `null`: there is none here. */
+  ai: { name: string; onThisComputer: boolean } | null;
+  /** It has music from an earlier edit. */
+  hasMusic: boolean;
+  /** The number of the next change. Goes on when the screen is opened again. */
+  nextChange: number;
+}
+
+/** What the model answered (`ask_local_edit`), on the original's clock. */
+export interface LocalEditAnswerDto {
+  cut: EditSpan[];
+  keep: EditSpan[];
+  silences: boolean | null;
+  fillers: boolean | null;
+  captions: boolean | null;
+  zoom: boolean | null;
+  say: string | null;
+  /** Absent: as it is. `null`: take it off. */
+  music?: EditMusic | null;
+  /** Take the last change back, and nothing else. */
+  undo: boolean;
+}
+
+/** Tells the person's own model what to cut. It gets the transcript only. */
+export function askLocalEdit(id: string, wish: string, cuts: EditSpan[]): Promise<LocalEditAnswerDto> {
+  return invoke<LocalEditAnswerDto>("ask_local_edit", { id, wish, cuts });
+}
+
+export function readLocalEdit(id: string): Promise<LocalEditDto> {
+  return invoke<LocalEditDto>("read_local_edit", { id });
+}
+
+/** Listens for "um" with the speech model on this computer: some seconds. */
+export function findLocalEditFillers(id: string): Promise<EditSpan[]> {
+  return invoke<EditSpan[]>("find_local_edit_fillers", { id });
+}
+
+export interface EditExtras {
+  captions: boolean;
+  zoom: boolean;
+  music: EditMusic | null;
+}
+
+/** What gets drawn into the picture, on the edited video's clock. */
+export interface LocalEditLookDto {
+  captions: { startMs: number; endMs: number; text: string }[];
+  /** The captions' letters, as a part of the picture's width. */
+  letters: number;
+  camera: CameraKey[];
+  /** The music starts again after `lengthMs`. `volume`: a time and a factor. */
+  music: { lengthMs: number; volume: [number, number][] } | null;
+}
+
+export function lookLocalEdit(id: string, cuts: EditSpan[], extras: EditExtras): Promise<LocalEditLookDto> {
+  return invoke<LocalEditLookDto>("look_local_edit", { id, cuts, extras });
+}
+
+/** Asks for a music file and prepares it. `null`: none was chosen. */
+export function chooseLocalEditMusic(id: string): Promise<EditMusic | null> {
+  return invoke<EditMusic | null>("choose_local_edit_music", { id });
+}
+
+/** The edit as its screen shows it, for an agent that takes part in it. */
+export interface LocalEditShownDto extends Omit<EditExtras, "music"> {
+  /** The name of the music. */
+  music: string | null;
+  cuts: EditSpan[];
+  /** Every change that Undo can take back, oldest first. */
+  changes: ({ id: number; byAgent: boolean } & EditChange)[];
+  /** Being saved, or another change is on its way. */
+  busy: boolean;
+  /** The last change of an agent that is in it. */
+  turn: number;
+}
+
+/** `null` when the edit screen closes. */
+export function showLocalEdit(id: string, shown: LocalEditShownDto | null): Promise<void> {
+  return invoke<void>("show_local_edit", { id, shown });
+}
+
+/** A change by the person's own agent. With no `answer` it takes the changes in `undo` back. */
+export interface LocalEditAgentChange {
+  id: string;
+  turn: number;
+  answer: LocalEditAnswerDto | null;
+  undo: number[];
+}
+
+export function onLocalEditAgent(handler: (change: LocalEditAgentChange) => void): Promise<UnlistenFn> {
+  return listenIfAvailable<LocalEditAgentChange>("local-edit-agent", (event) => handler(event.payload));
+}
+
+export type LocalEditAgent = "claudeCode" | "claudeApp" | "codex";
+
+/** The agents on this computer that open with a recording. */
+export function localEditAgents(): Promise<LocalEditAgent[]> {
+  return invoke<LocalEditAgent[]>("local_edit_agents");
+}
+
+/**
+ * Opens the recording in an agent, with the first message written. `null`:
+ * resolves with that message, to be pasted into any other agent.
+ */
+export function handOverLocalEdit(id: string, agent: LocalEditAgent | null, wish: string): Promise<string | null> {
+  return invoke<string | null>("hand_over_local_edit", { id, agent, wish });
+}
+
+/** Saves what the cuts leave as a new recording, and resolves with its id. */
+export function saveLocalEdit(id: string, cuts: EditSpan[], extras: EditExtras, title: string): Promise<string> {
+  return invoke<string>("save_local_edit", { id, cuts, extras, title });
+}
+
+/** Stops whatever is being worked out or saved for this recording. */
+export function cancelLocalEdit(id: string): Promise<void> {
+  return invoke<void>("cancel_local_edit", { id });
+}
+
+export function onLocalEditProgress(
+  handler: (payload: { id: string; progress: number }) => void,
+): Promise<UnlistenFn> {
+  return listenIfAvailable<{ id: string; progress: number }>("local-edit-progress", (event) => handler(event.payload));
 }
 
 export function revealLocalRecordingFile(path: string): Promise<void> {
@@ -2673,7 +2837,8 @@ export function onDictationPillLevel(handler: (level: number) => void): Promise<
 // counts is decided in Rust.
 
 export type ActMode = "preview" | "background" | "drive" | "guide";
-export type ActBrain = "claude" | "codex" | "provider" | "local";
+/** "deepSeek" is on and off by its own switch, `deepseek` in a change. */
+export type ActBrain = "claude" | "codex" | "provider" | "local" | "deepSeek";
 export type ActLocalApp = "ollama" | "lmStudio";
 
 export interface ActDestination {
@@ -2690,11 +2855,23 @@ export interface ActSettingsDto {
   driveAllowed: boolean;
   brain: ActBrain;
   /** Goes on when `brain` has reached its limit; null for none. */
-  backup: ActBrain | null;
+  backup: Exclude<ActBrain, "deepSeek"> | null;
   pictures: boolean;
   record: boolean;
+  /** Asks only before paying, deleting for good and what reaches others. */
+  auto: boolean;
+  /** Sends every test script's result to its page on Clipy. Null in Clipy
+   *  Local, which has no such page. */
+  sendResults: boolean | null;
   localApp: ActLocalApp;
   localModel: string;
+  /** Null: the quick one that Clipy picks. */
+  claudeModel: string | null;
+  codexModel: string | null;
+  /** The speed Codex's own app uses, for more of the plan. */
+  codexFast: boolean;
+  /** A key for DeepSeek is kept. It never comes here. */
+  deepseekKey: boolean;
   driver: { ready: boolean; version: string; supported: boolean };
   /** Where a task's data would go; null while the choice is not complete. */
   destination: ActDestination | null;
@@ -2730,8 +2907,8 @@ export interface ActControlModel {
 export type ActSettingsChange = Partial<
   Pick<
     ActSettingsDto,
-    "enabled" | "mode" | "driveAllowed" | "brain" | "backup" | "pictures" | "record" | "localApp" | "localModel"
-  > & { controlModel: boolean }
+    "enabled" | "mode" | "driveAllowed" | "brain" | "backup" | "pictures" | "record" | "auto" | "localApp" | "localModel" | "claudeModel" | "codexModel" | "codexFast"
+  > & { controlModel: boolean; deepseek: boolean; sendResults: boolean }
 >;
 
 export type ActInstallProgress =
@@ -2746,6 +2923,15 @@ export function getActSettings(): Promise<ActSettingsDto> {
 
 export function setActSettings(change: ActSettingsChange): Promise<ActSettingsDto> {
   return invoke<ActSettingsDto>("set_act_settings", { change });
+}
+
+/** Keeps an OpenRouter key in the system's own store and turns DeepSeek on. */
+export function saveDoDeepseekKey(key: string): Promise<ActSettingsDto> {
+  return invoke<ActSettingsDto>("save_do_deepseek_key", { key });
+}
+
+export function deleteDoDeepseekKey(): Promise<ActSettingsDto> {
+  return invoke<ActSettingsDto>("delete_do_deepseek_key");
 }
 
 /** Agrees to exactly the destination that was shown. */
@@ -2810,7 +2996,7 @@ export type ActCard =
   | { kind: "step"; n: number; text: string; at: number | null; of: number | null }
   | {
       kind: "ended";
-      how: "done" | "question" | "limit" | "stopped" | "failed" | "lost" | "taught" | "notTaught";
+      how: "done" | "question" | "limit" | "stopped" | "failed" | "lost" | "someFailed" | "taught" | "notTaught";
       summary: string;
       steps: Array<{ n: number; label: string; status: ActStepStatus }>;
       recording: boolean;
@@ -2823,9 +3009,16 @@ export type ActCard =
       saving: "no" | "offer" | { cannot: ActUnsaveable };
       /** A saved task that did not fit any more: an AI can do the rest. */
       finish: boolean;
+      /** A test script: what came of each step. Empty for a task. */
+      script: Array<{ n: number; step: string; outcome: ActStepOutcome; note: string | null }>;
+      /** Whether its result can go to its page on Clipy, or goes there by
+       *  itself. */
+      sending: "no" | "offer" | "always";
     };
 
-export type ActUnsaveable = "place" | "drag" | "text" | "address" | "other";
+export type ActStepOutcome = "passed" | "failed" | "needs_person" | "not_run";
+
+export type ActUnsaveable = "place" | "drag" | "text" | "address" | "dial" | "long" | "nothing" | "unfinished" | "other";
 
 /** What the window of a saved task asks for: its name, or the texts it needs. */
 export type ActTaskForm =
@@ -2915,8 +3108,40 @@ export function actOpenRun(guide: boolean): Promise<void> {
   return invoke<void>("act_open_run", { guide });
 }
 
+/** Sends the result of the test script that ended last to its page on Clipy.
+ *  `open`: and shows that page. */
+export function actSendResult(open: boolean): Promise<void> {
+  return invoke<void>("act_send_result", { open });
+}
+
+/** What to put in the box as it opens: the name of a saved script. */
+export function actBoxWords(): Promise<string | null> {
+  return invoke<string | null>("act_box_words");
+}
+
 export function actCloseBox(): Promise<void> {
   return invoke<void>("act_close_box");
+}
+
+/** What a pasted text is as a test script, or null when it is one task. */
+export interface ActScriptRead {
+  steps: number;
+  /** How many say what has to be so after them. */
+  checks: number;
+  /** More steps than can be run. */
+  tooLong: boolean;
+  /** A made-up password stands in it. */
+  hasPassword: boolean;
+  /** It signs in as somebody that no login is saved for. */
+  unknownLogin: string | null;
+}
+
+export function actReadScript(text: string): Promise<ActScriptRead | null> {
+  return invoke<ActScriptRead | null>("act_read_script", { text });
+}
+
+export function actBoxHeight(height: number): Promise<void> {
+  return invoke<void>("act_box_height", { height });
 }
 
 export function actRunTyped(task: string): Promise<void> {
@@ -2928,6 +3153,26 @@ export function actOpenSettings(): Promise<void> {
 }
 
 // Saved tasks (`act/saved.rs`): files on this computer, done again without AI.
+
+/** A login for test scripts. Its password never comes back to a window. */
+export interface DoLogin {
+  id: string;
+  name: string;
+  place: string;
+  username: string;
+}
+
+export function getDoLogins(): Promise<DoLogin[]> {
+  return invoke<DoLogin[]>("get_do_logins");
+}
+
+export function saveDoLogin(login: Omit<DoLogin, "id"> & { password: string }): Promise<DoLogin[]> {
+  return invoke<DoLogin[]>("save_do_login", login);
+}
+
+export function deleteDoLogin(id: string): Promise<DoLogin[]> {
+  return invoke<DoLogin[]>("delete_do_login", { id });
+}
 
 export function getSavedTasks(): Promise<SavedTasksDto> {
   return invoke<SavedTasksDto>("get_saved_tasks");

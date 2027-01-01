@@ -20,12 +20,14 @@ import {
   hotkeyKeycaps as keycaps,
   isCombination,
   isImeComposing,
+  pairKeycaps,
   shortcutCaptureAction,
 } from "../../lib/hotkey";
+import { useShortcutReach } from "../../lib/desktopSession";
 import { useDesktopT } from "../../lib/messages";
 import { isMacOS } from "../../lib/platform";
 import { inlineKeyLabel } from "../tips/tipKeys";
-import { Icon, InfoTip, Switch } from "./ui";
+import { HelpLine, Icon, InfoTip, Switch } from "./ui";
 
 const PILL =
   "shrink-0 rounded-full border border-strong px-3.5 py-1.5 text-[13px] font-semibold text-ink-text transition-colors hover:border-flash-500/50 hover:bg-flash-500/10 hover:text-flash-600 disabled:opacity-50";
@@ -50,25 +52,28 @@ export type WindowsTalkKey = (typeof WINDOWS_TALK_KEYS)[number];
 /** The keys offered to click while a talk field listens. */
 const TALK_KEY_CHOICES: Record<TalkSettingsDto["platform"], TalkKey[]> = {
   mac: ["fn", "option", "right_option", "control", "right_shift"],
-  windows: ["right_control", "right_shift", "control", "f9"],
+  windows: ["ctrl_win", "alt_win", "right_control", "right_shift", "control", "f9"],
   linux: ["right_control", "right_shift", "control", "f9"],
 };
 
 /** For Do on a Mac: its default in the beta (`beta_do_key`), and the right Command key, which only Do takes (`key_allowed_here`). */
 const MAC_DO_KEY_CHOICES: TalkKey[] = ["Ctrl+Shift+KeyD", "right_command"];
 
-/** Option covers Right Option too (`TalkKey::overlaps` in talk.rs). */
+/** Option covers Right Option too, and Ctrl is in Ctrl+Win (`TalkKey::overlaps` in talk.rs). */
 function sameTalkKey(a: TalkKey, b: TalkKey): boolean {
-  const family = (key: TalkKey) => (key === "right_option" ? "option" : key === "right_control" ? "control" : key);
+  const family = (key: TalkKey) =>
+    key === "right_option" ? "option" : key === "right_control" || key === "ctrl_win" ? "control" : key;
   return family(a) === family(b);
 }
 
 type Field = RecorderShortcutAction | "stop" | TalkKind;
 
-/** Keycaps for a talk key: one key or a combination, held or pressed twice. Names from `talk.keys`. */
+/** Keycaps for a talk key: one key, a pair or a combination, held or pressed twice. Names from `talk.keys`. */
 export function talkKeycaps(key: TalkKey, name: (key: NamedTalkKey) => string): string[] {
   if (key === "off") return [];
   if (isCombination(key)) return keycaps(key);
+  const pair = pairKeycaps(key);
+  if (pair) return [...pair];
   return [(NAMED_TALK_KEYS as readonly string[]).includes(key) ? name(key as NamedTalkKey) : key.toUpperCase()];
 }
 
@@ -119,6 +124,7 @@ export function ShortcutsEditor({
   const id = useId();
   const fields = useRef<Partial<Record<Field, HTMLButtonElement | null>>>({});
   const [rows, setRows] = useState<RecorderShortcutDto[]>([]);
+  const reach = useShortcutReach();
   const [listening, setListening] = useState<Field | null>(null);
   const listeningTalk = listening === "show" || listening === "dictate" || listening === "do";
   const [talk, setTalk] = useState<TalkSettingsDto | null>(null);
@@ -448,14 +454,19 @@ export function ShortcutsEditor({
     const clash = listening === kind ? undefined : talk?.clashes.find((one) => one.kind === kind);
     if (!talk || !clash) return null;
     const label = inlineKeyLabel(key, talk.platform, desktopT);
+    const text =
+      clash.reason === "app"
+        ? t("talk.clash.app", { app: clash.app ?? "", key: label })
+        : clash.reason === "taken"
+          ? t("talk.clash.taken", { key: label })
+          : t("talk.clash.filterKeys", { key: label });
     return (
-      <p id={`${id}-${kind}-clash`} role="status" className="text-[12px] leading-snug text-flash-600">
-        {clash.reason === "app"
-          ? t("talk.clash.app", { app: clash.app ?? "", key: label })
-          : clash.reason === "taken"
-            ? t("talk.clash.taken", { key: label })
-            : t("talk.clash.filterKeys", { key: label })}
-      </p>
+      <div className="flex items-center gap-1 text-[12px] leading-snug text-flash-600">
+        <p id={`${id}-${kind}-clash`} role="status">{text}</p>
+        {clash.reason !== "app" && clash.reason !== "taken" && (
+          <InfoTip text={t("talk.clash.moreFilterKeys")} labelledBy={`${id}-${kind}-clash`} />
+        )}
+      </div>
     );
   };
 
@@ -487,7 +498,10 @@ export function ShortcutsEditor({
 
   return (
     <div>
-      <Row id={`${id}-stop`} label={t("startStop")} hint={t("worksAnywhere")} warning={problem("stop")}>
+      {(reach === "record" || reach === "none") && (
+        <p className="px-5 py-2 text-[12px] leading-snug text-ink-secondary">{t(`wayland.${reach}`)}</p>
+      )}
+      <Row id={`${id}-stop`} label={t("startStop")} hint={reach === "none" ? "" : t("worksAnywhere")} warning={problem("stop")}>
         {field("stop", t("stopName"), stopHotkey)}
       </Row>
       {talk?.supported &&
@@ -499,11 +513,12 @@ export function ShortcutsEditor({
         ]).map((kind) => {
           const key = { show: talk.key, dictate: talk.dictateKey, do: talk.doKey }[kind];
           const name = { show: t("talk.label"), dictate: t("talk.dictateLabel"), do: t("talk.doLabel") }[kind];
+          const more = kind === "do" ? t("talk.moreDo") : undefined;
           const hint = { show: t("talk.hint"), dictate: t("talk.dictateHint"), do: t("talk.doHint") }[kind];
           const caps = talkKeyName(key);
           const clash = clashLine(kind, key);
           return (
-            <Row key={kind} id={`${id}-${kind}`} label={name} hint={hint} warning={problem(kind) ?? choices(kind) ?? clash}>
+            <Row key={kind} id={`${id}-${kind}`} label={name} hint={hint} more={more} warning={problem(kind) ?? choices(kind) ?? clash}>
               {keyField({
                 target: kind,
                 caps,
@@ -528,13 +543,20 @@ export function ShortcutsEditor({
           <InfoTip text={talk.platform !== "mac" ? t("talk.howToWindowsMore") : t("talk.howToMore")} labelledBy={`${id}-how-to`} />
         </div>
       )}
+      {/* Clipy dictates during a recording too, and a held Control draws a
+          Flare there, so a Control key has to say which it does. */}
+      {talk?.supported && (talk.dictateKey === "control" || talk.dictateKey === "right_control") && (
+        <p className="px-5 pb-2 text-[12px] leading-snug text-ink-secondary">
+          {t(talk.dictateKey === "control" ? "talk.besideRecordingTwice" : "talk.besideRecording")}
+        </p>
+      )}
       {/* Only when they apply: macOS's own use of Fn, and its dictation
           shortcut on a double Control press. */}
       {talk?.supported &&
         [talk.key, talk.dictateKey, talk.doKey].includes("fn") &&
         talk.fnUsage !== "nothing" && (
           <div className="px-5 pb-2">
-            <p className="text-[12px] leading-snug text-flash-600">{tTalk("fnClash")}</p>
+            <HelpLine className="text-flash-600" text={tTalk("fnClash")} more={tTalk("moreFnClash")} />
             <button
               type="button"
               onClick={() => void openPrivacySettings("keyboard").catch((err) => setError(String(err)))}
@@ -545,7 +567,7 @@ export function ShortcutsEditor({
           </div>
         )}
       {talk?.supported && talk.platform === "mac" && [talk.key, talk.dictateKey, talk.doKey].includes("control") && (
-        <p className="px-5 pb-2 text-[12px] leading-snug text-ink-secondary">{tTalk("controlHint")}</p>
+        <HelpLine className="px-5 pb-2 text-ink-secondary" text={tTalk("controlHint")} more={tTalk("moreControl")} />
       )}
       {talk?.supported && talk.pauseMediaSupported && (
         <div className={`flex items-center gap-3 px-5 py-2 ${talk.key === "off" && talk.dictateKey === "off" ? "opacity-50" : ""}`}>
@@ -633,19 +655,24 @@ function Row({
   id,
   label,
   hint,
+  more,
   children,
   warning,
 }: {
   id: string;
   label: string;
   hint: string;
+  more?: string;
   children: React.ReactNode;
   warning?: React.ReactNode;
 }) {
   return (
     <div className="grid grid-cols-[96px_minmax(0,1fr)] items-center gap-x-3 px-5 py-2">
       <div>
-        <div className="text-[14px] font-semibold leading-tight text-ink-text">{label}</div>
+        <div className="flex items-center gap-1">
+          <div id={`${id}-label`} className="text-[14px] font-semibold leading-tight text-ink-text">{label}</div>
+          {more && <InfoTip text={more} labelledBy={`${id}-label`} />}
+        </div>
         <div id={`${id}-hint`} className="text-[11px] leading-snug text-ink-secondary">{hint}</div>
       </div>
       <div className="min-w-0">{children}</div>

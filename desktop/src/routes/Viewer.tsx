@@ -3,9 +3,11 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocale, useTranslations } from "use-intl";
 import { ClipyWordmark } from "../components/ClipyWordmark";
+import { LocalEditor } from "../components/LocalEditor";
 import { MeetingPanel, useMeeting } from "../components/MeetingPanel";
 import { UploadToClipy } from "../components/UploadToClipy";
 import { Icon } from "../components/recorder/ui";
+import { clock } from "../lib/clock";
 import { followSystemLook } from "../lib/recorderLook";
 import { byPlatform, deviceName } from "../lib/platform";
 import {
@@ -21,6 +23,7 @@ import {
 } from "../lib/viewerShortcuts";
 import {
   onLocalRecordingRenamed,
+  onLocalViewerEdit,
   onLocalRecordingProgress,
   readLocalRecording,
   renameLocalRecording,
@@ -34,14 +37,6 @@ import {
 import { canExportLocal, suggestedName } from "../lib/localExport";
 import { limitLocalTitle } from "../lib/localTitle";
 import { useRecordingVideoSrc } from "../lib/recordingVideo";
-
-function clock(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
-}
 
 function recordedOn(ms: number, locale: string): string {
   if (!ms) return "";
@@ -92,7 +87,8 @@ function renderHighlightedText(
 /**
  * The AREC viewer: a local recording read straight from its folder. Video
  * on top, the moments and transcript beside it, every timestamp seeks.
- * Read-only on purpose; editing stays on the web app.
+ * Edit opens `LocalEditor` in the same window; it saves a new recording, so
+ * the one shown here never changes.
  */
 export default function Viewer() {
   const t = useTranslations("desktop.viewer");
@@ -104,6 +100,13 @@ export default function Viewer() {
   // doing that appears exactly where the behaviour was just experienced.
   const openedAutomatically = useMemo(() => params.get("auto") === "1", [params]);
   const [recording, setRecording] = useState<LocalRecordingDto | null>(null);
+  const [editing, setEditing] = useState(() => params.get("edit") === "1");
+  useEffect(() => {
+    const asked = onLocalViewerEdit(() => setEditing(true));
+    return () => {
+      void asked.then((stop) => stop()).catch(() => {});
+    };
+  }, []);
   const videoSrc = useRecordingVideoSrc(recording?.videoPath);
   const [error, setError] = useState<string | null>(null);
   const [revealError, setRevealError] = useState<string | null>(null);
@@ -504,10 +507,15 @@ export default function Viewer() {
   const dateText = recordedOn(recording.recordedAtMs, locale);
   const displayTitle = recording.title || (dateText ? t("recordedFrom", { date: dateText }) : t("untitled"));
   const finished = recording.stage === "ready" || recording.stage === "failed";
+  const canEdit = finished && Boolean(recording.sealed && recording.videoPath);
+
+  if (editing && canEdit && recording.videoPath) {
+    return <LocalEditor id={recording.id} title={displayTitle} videoPath={recording.videoPath} onClose={() => setEditing(false)} />;
+  }
 
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-surface text-ink-text">
-      <header className="flex items-center gap-4 border-b border-subtle px-6 py-3">
+      <header className="flex items-center gap-2 border-b border-subtle px-5 py-3">
         <ClipyWordmark size={22} />
         <div className="min-w-0 flex-1">
           {renaming ? (
@@ -576,7 +584,7 @@ export default function Viewer() {
                   className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[12px] font-medium text-ink-secondary hover:bg-row hover:text-ink-text"
                 >
                   <Icon name="edit" size={13} />
-                  <span>{t("rename")}</span>
+                  <span className="hidden xl:inline">{t("rename")}</span>
                 </button>
               )}
             </div>
@@ -592,6 +600,17 @@ export default function Viewer() {
           <span className="rounded-full bg-note px-3 py-1 text-[12px] font-medium text-note-ink">
             {recording.stage === "failed" ? t("processingFailed") : t("preparing")}
           </span>
+        )}
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => setEditing(true)}
+            title={t("edit.openHint")}
+            className="inline-flex items-center gap-1.5 rounded-full bg-row px-4 py-2 text-[13px] font-semibold hover:bg-row-hover"
+          >
+            <Icon name="scissors" size={15} />
+            {t("edit.open")}
+          </button>
         )}
         <UploadToClipy
           id={recording.id}

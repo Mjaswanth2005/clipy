@@ -1,6 +1,6 @@
 [package]
 name = "clipy-desktop"
-version = "1.1.128"
+version = "1.1.138"
 description = "Clipy screen recorder — cross-platform desktop app"
 authors = ["Clipy"]
 edition = "2021"
@@ -92,6 +92,9 @@ time = { version = "0.3", features = ["parsing"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 bytes = "1"
 regex = "1"
+# The folder of the app's data, when an agent runs the app as a command and
+# there is no Tauri app to ask (`local/edit/client.rs`). Tauri uses it too.
+dirs = "6"
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 ffmpeg = { package = "ffmpeg-next", git = "https://github.com/CapSoftware/rust-ffmpeg", rev = "49db1fede112" }
 
@@ -113,10 +116,14 @@ clipy-local-edition = { path = "crates/clipy-local-edition", optional = true }
 # call detector. Pure Rust, no network (the notes request goes through
 # clipy-local-moments' client).
 clipy-local-meetings = { path = "crates/clipy-local-meetings" }
+# Cleans up the person mask of the camera background effects and puts the
+# person over the new background. Pure Rust, no dependencies.
+clipy-camera-matte = { path = "crates/clipy-camera-matte" }
 # Do: carries out a spoken or typed task in the user's apps, or shows where to
 # click (`act.rs`), with the user's own model.
 clipy-local-act = { path = "crates/clipy-local-act" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "shape-run-cache", "fontconfig"] }
 
 # Only the native audio capture backends open cpal streams. Linux uses its
 # ALSA host, whose default device PipeWire and PulseAudio both serve.
@@ -143,7 +150,7 @@ device_query = "4.0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 displays (RandR), windows (EWMH), input and screen reads for Clipy Local
 # on Linux. Already in the graph through Tauri; MIT OR Apache-2.0.
-x11rb = { version = "0.13", features = ["randr", "xfixes", "xinput", "shm", "record", "xtest"] }
+x11rb = { version = "0.13", features = ["randr", "xfixes", "xinput", "shm", "record", "xtest", "composite"] }
 # Wayland capture: the xdg-desktop-portal ScreenCast and GlobalShortcuts
 # portals (the only unprivileged route to the screen and to global keys on
 # Wayland). Built on the zbus 5 already in the graph; the async-io runtime
@@ -155,6 +162,11 @@ pipewire = "0.10"
 # Drives the portal's async calls from plain threads; already in the graph
 # through zbus. Apache-2.0 OR MIT.
 futures-lite = "2"
+# The logins a person saves for Do's test scripts go to the desktop's own
+# secret store (GNOME Keyring, KWallet) over the zbus 5 already in the graph
+# (`act/logins.rs`; the Mac's Keychain comes with `security-framework`).
+# MIT OR Apache-2.0.
+secret-service = { version = "5.1", default-features = false, features = ["rt-async-io-crypto-rust"] }
 # Click-through overlays (`cursor_track::set_ignore_cursor_events`): the
 # input shape is set on the GTK window directly. Already in the graph through
 # Tauri (same version); MIT.
@@ -241,6 +253,8 @@ features = [
 # source picker, opening Settings panels for permission help URLs).
 # ---------------------------------------------------------------------------
 [target.'cfg(target_os = "windows")'.dependencies]
+# The same in Windows' Credential Manager. MIT OR Apache-2.0.
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 windows-capture = "1.4"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -284,7 +298,7 @@ windows = { version = "0.58", features = [
     # Clipboard history pastes into the previous window with SendInput; the
     # Dictate key is read with GetAsyncKeyState (`talk.rs`).
     "Win32_UI_Input_KeyboardAndMouse",
-    # FILTERKEYS: whether holding Right Shift turns on Filter Keys (`talk.rs`).
+    # FILTERKEYS: holding Right Shift must not open Filter Keys (`filter_keys.rs`).
     "Win32_UI_Accessibility",
     # GetModuleHandleW, for the low-level keyboard hook that takes Esc during
     # a Talk take or the window picker (`esc_swallow.rs`).
@@ -347,6 +361,14 @@ panic = "abort"
 strip = true
 debug = true
 split-debuginfo = "packed"
+
+# Works on every pixel of a live camera, so it is built for speed: at the
+# app's "s", and even more so in a dev build, frames would be dropped.
+[profile.release.package.clipy-camera-matte]
+opt-level = 3
+
+[profile.dev.package.clipy-camera-matte]
+opt-level = 3
 
 # Build scripts and proc macros run during the build and never ship, so do not
 # strip them. On macOS 27.2 / Xcode 27.2 (Mac runner, Oct 2026) some stripped

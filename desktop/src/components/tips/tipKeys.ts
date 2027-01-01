@@ -6,7 +6,7 @@
  * Key names reuse the Shortcuts editor's catalog (`desktop.shortcuts.talk.keys`
  * and `keysWindows`), so a tip calls a key exactly what Settings calls it.
  */
-import { formatHotkey, hotkeyKeycaps, isCombination } from "../../lib/hotkey";
+import { formatHotkey, hotkeyKeycaps, isCombination, pairKeycaps } from "../../lib/hotkey";
 import type { DesktopT } from "../../lib/messages";
 
 export type TipPlatform = "mac" | "windows" | "linux";
@@ -38,11 +38,14 @@ export function hasKey(key: string | null | undefined): key is string {
 
 /**
  * The label Settings → Shortcuts shows for a talk key: "⌥", "Right ⇧", "fn"
- * on the Mac, "Right Shift", "Ctrl" on Windows and Linux, "F13" anywhere.
+ * on the Mac, "Right Shift", "Ctrl" on Windows and Linux, "Ctrl+Win" on
+ * Windows, "F13" anywhere.
  */
 export function shortcutsKeyLabel(key: string, platform: TipPlatform, t: DesktopT): string {
   if (!hasKey(key)) return "";
   if (isCombination(key)) return formatHotkey(key, platform);
+  const pair = pairKeycaps(key);
+  if (pair) return pair.join("+");
   if (!isNamed(key)) return key.toUpperCase();
   if (platform !== "mac" && (PC_WORD_KEYS as readonly string[]).includes(key)) {
     return t(`shortcuts.talk.keysWindows.${key}`);
@@ -97,7 +100,7 @@ export function escLabel(platform: TipPlatform, t: DesktopT): string {
 export function defaultHotkeys(platform: TipPlatform): { stop: string; pause: string; clipboard: string } {
   return platform === "mac"
     ? { stop: "Meta+Alt+KeyR", pause: "Meta+Alt+KeyP", clipboard: "Meta+Shift+KeyV" }
-    : { stop: "Control+Alt+KeyR", pause: "Control+Alt+KeyP", clipboard: "Control+Shift+KeyV" };
+    : { stop: "Control+Alt+KeyR", pause: "Control+Alt+KeyP", clipboard: platform === "linux" ? "Control+Alt+KeyV" : "Control+Shift+KeyV" };
 }
 
 /** Keycaps for a stored hotkey in the tip's platform style ("⇧⌘V" or "Ctrl+Shift+V"). */
@@ -157,6 +160,9 @@ export function tipBodyKey(tip: TipCopyInput, hotkeys: TipHotkeys): string {
       return hasKey(tip.dictateKey) ? "dictateIntro.body" : "dictateIntro.bodyOff";
     case "doKey":
       return hasKey(tip.doKey) ? "doKey.body" : "doKey.bodyOff";
+    case "talkKeys":
+      if (!hasKey(tip.showKey)) return hasKey(tip.dictateKey) ? "talkKeys.bodyTalk" : "talkKeys.bodyOff";
+      return hasKey(tip.dictateKey) ? "talkKeys.body" : "talkKeys.bodyShow";
     case "clipboardHistory":
       return hotkeys.clipboard ? "clipboardHistory.body" : "clipboardHistory.bodyNoShortcut";
     case "recordStart":
@@ -188,6 +194,7 @@ export const TIP_IDS = [
   "clipboardHistory",
   "doLanguages",
   "doKey",
+  "talkKeys",
   "recordStart",
   "recordDone",
 ] as const;

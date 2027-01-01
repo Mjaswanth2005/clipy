@@ -10,7 +10,7 @@ import {
   runSavedTask,
   type SavedTasksDto,
 } from "../../lib/bridge";
-import { Notice, SectionTitle, SettingRow } from "./ui";
+import { HelpLine, Notice, SectionTitle, SettingRow } from "./ui";
 
 const LINK = "text-[13px] font-semibold text-ink-secondary hover:text-ink-text disabled:opacity-50";
 const RUN =
@@ -63,8 +63,8 @@ export function SavedTasks() {
   if (!saved || (saved.tasks.length === 0 && !saved.last)) return null;
   return (
     <section aria-label={t("title")}>
-      <SectionTitle>{t("title")}</SectionTitle>
-      <p className="-mt-1 px-5 pb-2 text-[12px] leading-snug text-ink-secondary">{t("hint")}</p>
+      <SectionTitle more={t("more")}>{t("title")}</SectionTitle>
+      <HelpLine className="-mt-1 px-5 pb-2 text-ink-secondary" text={t("hint")} />
       {error && <div className="px-5 pb-2"><Notice tone="error">{error}</Notice></div>}
       {saved.last && (
         <SettingRow

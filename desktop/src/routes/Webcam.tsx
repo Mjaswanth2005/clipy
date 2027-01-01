@@ -93,14 +93,19 @@ export default function Webcam() {
   // Windows only: effects are composited here (camera_effects.m does it on macOS).
   const compositorLoadRef = useRef<Promise<CameraCompositor> | null>(null);
   const compositorRef = useRef<CameraCompositor | null>(null);
+  // While a chosen background loads, the bubble waits: drawing the camera as
+  // it is would show the very room the person asked to hide.
+  const backgroundLoadingRef = useRef(false);
 
   useEffect(() => {
     if (!isWindows) return;
     if (effects.background === "original") {
       compositorRef.current = null;
+      backgroundLoadingRef.current = false;
       return;
     }
     let stale = false;
+    backgroundLoadingRef.current = compositorRef.current === null;
     compositorLoadRef.current ??= import("../lib/cameraCompositor")
       .then(({ CameraCompositor }) => CameraCompositor.create())
       .catch((err) => {
@@ -110,11 +115,14 @@ export default function Webcam() {
     compositorLoadRef.current
       .then(async (compositor) => {
         await compositor.prepare(effects);
-        if (!stale) compositorRef.current = compositor;
+        if (stale) return;
+        compositorRef.current = compositor;
+        backgroundLoadingRef.current = false;
       })
       .catch((err) => {
         if (stale) return;
         compositorRef.current = null;
+        backgroundLoadingRef.current = false;
         reportWebviewError(`camera effect failed: ${webcamDebugMessage(err)}`, err instanceof Error ? err.stack ?? null : null, "webcam.effects");
         setError(CAMERA_EFFECT_UNAVAILABLE);
       });
@@ -324,6 +332,17 @@ export default function Webcam() {
 
     let cancelled = false;
 
+    // The screen refreshes two or more times for each camera frame. Cutting
+    // the same frame out again would only cost time.
+    let newFrame = true;
+    const watchFrames = (video: HTMLVideoElement) => {
+      if (cancelled || !("requestVideoFrameCallback" in video)) return;
+      video.requestVideoFrameCallback(() => {
+        newFrame = true;
+        watchFrames(video);
+      });
+    };
+
     const drawFrame = () => {
       const canvas = canvasRef.current;
       const video = videoRef.current;
@@ -343,19 +362,23 @@ export default function Webcam() {
       if (video.readyState >= 2 && video.videoWidth > 0) {
         const compositor = compositorRef.current;
         const { width: w, height: h } = backingSizeFor(canvas);
-        if (compositor && w > 0 && h > 0) {
+        if (compositor && w > 0 && h > 0 && !newFrame) {
+          // The canvas still shows this frame.
+        } else if (compositor && w > 0 && h > 0) {
+          newFrame = !("requestVideoFrameCallback" in video);
           // Composite at the size the cover crop displays, then crop and mirror as usual.
           const scale = Math.max(w / video.videoWidth, h / video.videoHeight);
           const width = Math.max(1, Math.round(video.videoWidth * scale));
           const height = Math.max(1, Math.round(video.videoHeight * scale));
           try {
-            drawMirroredCover(canvas, compositor.render(video, width, height), width, height, mirroredRef.current, lookRef.current, lookStateRef.current);
+            const composite = compositor.render(video, width, height);
+            drawMirroredCover(canvas, composite, composite.width, composite.height, mirroredRef.current, lookRef.current, lookStateRef.current);
           } catch (err) {
             compositorRef.current = null;
             reportWebviewError(`camera effect failed: ${webcamDebugMessage(err)}`, err instanceof Error ? err.stack ?? null : null, "webcam.effects");
             setError(CAMERA_EFFECT_UNAVAILABLE);
           }
-        } else {
+        } else if (!backgroundLoadingRef.current) {
           drawMirroredCover(canvas, video, video.videoWidth, video.videoHeight, mirroredRef.current, lookRef.current, lookStateRef.current);
         }
       }
@@ -381,6 +404,7 @@ export default function Webcam() {
         video.playsInline = true;
         video.srcObject = stream;
         videoRef.current = video;
+        watchFrames(video);
         await video.play().catch(() => {});
 
         const state = recordingStateRef.current;
@@ -517,7 +541,7 @@ export default function Webcam() {
         data-webcam-cutout={effects.background === "remove" && effects.canvas === "transparent" ? "true" : undefined}
         className={`webcam-bubble webcam-layout-${layout} relative h-full w-full overflow-hidden`}
       >
-        <CameraFrameOverlay frame={effects.frame} shape={webcamShapeForLayout(layout, shape)} />
+        <CameraFrameOverlay frame={effects.frame} frameRgb={effects.frameRgb} shape={webcamShapeForLayout(layout, shape)} />
         {shownError ? (
           <div
             className="flex h-full w-full items-center justify-center bg-ink-900/90 px-3 text-center text-[11px] leading-tight text-stone-300"

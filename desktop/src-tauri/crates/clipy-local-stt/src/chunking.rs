@@ -300,6 +300,36 @@ pub fn group_tokens_into_segments(tokens: &[String], timestamps: &[f64]) -> Vec<
     segs
 }
 
+/// Sub-word tokens (with their start times) into whole words. A token's time
+/// is where it starts, so a word ends where its last token does, one frame of
+/// the model on, or where the next word begins.
+pub fn tokens_to_words(tokens: &[(String, f64)]) -> Vec<TimedWord> {
+    const FRAME_SEC: f64 = 0.08;
+    let mut words: Vec<TimedWord> = Vec::new();
+    for (token, at) in tokens {
+        let starts_word = token.chars().next().is_some_and(char::is_whitespace);
+        match words.last_mut() {
+            Some(word) if !starts_word => {
+                word.text.push_str(token);
+                // The full stop comes after the pause that follows the word.
+                if has_letter_or_digit(token) {
+                    word.end = at + FRAME_SEC;
+                }
+            }
+            _ => words.push(TimedWord {
+                start: *at,
+                end: at + FRAME_SEC,
+                text: token.trim_start().to_string(),
+            }),
+        }
+    }
+    words.retain(|word| has_letter_or_digit(&word.text));
+    for i in 1..words.len() {
+        words[i - 1].end = words[i - 1].end.min(words[i].start.max(words[i - 1].start));
+    }
+    words
+}
+
 /// The tokens a piece owns, on the recording's timeline: those whose start
 /// falls in the piece's core. Merging at token level (rather than segment
 /// level) means a sentence that runs across a cut is never kept twice.
@@ -1524,6 +1554,19 @@ mod overlap_tests {
             }]),
             tokens_in_core(&p[0], &tokens, &times)
         );
+    }
+
+    #[test]
+    fn tokens_become_words_with_their_own_times() {
+        let tokens: Vec<(String, f64)> = [(" So", 0.4), (",", 0.9), (" um", 1.0), (" set", 1.6), ("tings", 1.8), (".", 3.0)]
+            .map(|(text, at)| (text.to_string(), at))
+            .to_vec();
+        let words: Vec<_> = tokens_to_words(&tokens)
+            .into_iter()
+            .map(|w| (w.text, (w.start * 100.0).round(), (w.end * 100.0).round()))
+            .collect();
+        assert_eq!(words, [("So,".into(), 40.0, 48.0), ("um".into(), 100.0, 108.0), ("settings.".into(), 160.0, 188.0)]);
+        assert!(tokens_to_words(&[(".".into(), 0.1)]).is_empty());
     }
 
     #[test]

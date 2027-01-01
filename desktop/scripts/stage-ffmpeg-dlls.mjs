@@ -27,7 +27,10 @@ import { env, exit, platform } from "node:process";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEST = path.join(HERE, "..", "src-tauri", "ffmpeg-bin");
 
-if (platform !== "win32") {
+// Tauri sets TAURI_ENV_PLATFORM for its build commands, also when it builds
+// for Windows on a Mac or Linux.
+const windowsBuild = platform === "win32" || env.TAURI_ENV_PLATFORM === "windows";
+if (!windowsBuild) {
   console.log(`[stage-ffmpeg-dlls] platform=${platform} — skipping (Windows only)`);
   exit(0);
 }

@@ -398,7 +398,7 @@ export default function LocalModePanel({ signedIn, listAll = false, onRetentionD
       {listAll && visible.map(recordingCard)}
       {!listAll && recordings[0] && recordingCard(recordings[0])}
       {!listAll && recordings.length > 1 && <button type="button" className="text-flash-600" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? t("hidePrevious") : t("previous", { count: recordings.length - 1 })}</button>}
-      {!listAll && showAll && <div className="max-h-40 space-y-2 overflow-y-auto">{recordings.slice(1).map(recordingCard)}</div>}
+      {!listAll && showAll && <div className="max-h-40 space-y-2 overflow-y-auto pr-2">{recordings.slice(1).map(recordingCard)}</div>}
     </section>
   );
 }

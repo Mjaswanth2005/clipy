@@ -114,6 +114,15 @@ impl LocalModelId {
         )
     }
 
+    /// Whether the model says when each word was said ([`crate::words_local`]).
+    /// Whisper only times whole sentences here, and leaves out most "um"s.
+    pub fn times_words(self) -> bool {
+        matches!(
+            self,
+            LocalModelId::EnglishFast | LocalModelId::EnglishWords | LocalModelId::ParakeetEn
+        )
+    }
+
     /// Whether the model reads the dictionary words passed to
     /// [`crate::transcribe_local_with_words`]: `english-words` and
     /// `parakeet-en` as hotwords.

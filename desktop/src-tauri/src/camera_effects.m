@@ -31,6 +31,86 @@ void clipy_camera_face_state_destroy(void *state) {
     (void)(__bridge_transfer ClipyFaceState *)state;
 }
 
+// Person segmentation for one stream of camera frames.
+//
+// Apple documents the request as stateful: it may use the frames it saw before,
+// when the same request and sequence handler see every frame. So these belong
+// to the processor, not to the camera queue's thread, which can change.
+@interface ClipyPersonState : NSObject
+@property(strong) VNGeneratePersonSegmentationRequest *request;
+@property(strong) VNSequenceRequestHandler *sequence;
+@property(strong) NSMutableData *mask;
+@end
+
+@implementation ClipyPersonState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _mask = [NSMutableData new];
+        [self restart];
+    }
+    return self;
+}
+
+- (void)restart {
+    _request = [VNGeneratePersonSegmentationRequest new];
+    _request.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+    _request.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+    _sequence = [VNSequenceRequestHandler new];
+}
+@end
+
+void *clipy_camera_person_state_create(void) {
+    return (__bridge_retained void *)[ClipyPersonState new];
+}
+
+void clipy_camera_person_state_destroy(void *state) {
+    (void)(__bridge_transfer ClipyPersonState *)state;
+}
+
+// Where the person is in an RGBA frame: 0 for background to 255 for person,
+// tightly packed, at a size Vision chooses. NULL when Vision has no answer.
+// The mask stays valid until the next call with the same state. `restart`
+// forgets the frames before, after a pause or a change of size.
+//
+// The bytes are passed on as they are. A CIImage of them would be read through
+// a grey colour profile, which can bend the soft values at the edge.
+const unsigned char *clipy_camera_person_mask(void *personState, const unsigned char *input, size_t width,
+                                              size_t height, size_t stride, bool restart, size_t *maskWidth,
+                                              size_t *maskHeight) {
+    @autoreleasepool {
+        if (!personState) return NULL;
+        ClipyPersonState *state = (__bridge ClipyPersonState *)personState;
+        CGColorSpaceRef colorSpace = NULL;
+        @try {
+            if (restart) [state restart];
+            colorSpace = CGColorSpaceCreateDeviceRGB();
+            NSData *bytes = [NSData dataWithBytesNoCopy:(void *)input length:stride * height freeWhenDone:NO];
+            CIImage *source = [CIImage imageWithBitmapData:bytes bytesPerRow:stride
+                size:CGSizeMake(width, height) format:kCIFormatRGBA8 colorSpace:colorSpace];
+            NSError *error = nil;
+            if (![state.sequence performRequests:@[state.request] onCIImage:source error:&error]) return NULL;
+            CVPixelBufferRef pixels = state.request.results.firstObject.pixelBuffer;
+            if (!pixels || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_OneComponent8) return NULL;
+            if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NULL;
+            size_t rowBytes = CVPixelBufferGetWidth(pixels), rows = CVPixelBufferGetHeight(pixels);
+            size_t from = CVPixelBufferGetBytesPerRow(pixels);
+            const unsigned char *base = CVPixelBufferGetBaseAddress(pixels);
+            state.mask.length = rowBytes * rows;
+            unsigned char *to = state.mask.mutableBytes;
+            for (size_t y = 0; base && y < rows; y++) memcpy(to + y * rowBytes, base + y * from, rowBytes);
+            CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+            *maskWidth = rowBytes;
+            *maskHeight = rows;
+            return base ? to : NULL;
+        } @catch (NSException *exception) {
+            return NULL;
+        } @finally {
+            if (colorSpace) CGColorSpaceRelease(colorSpace);
+        }
+    }
+}
+
 static CGRect ClipyClampRect(CGRect rect, CGRect bounds) {
     CGRect clamped = CGRectIntersection(rect, bounds);
     return CGRectIsNull(clamped) || CGRectIsEmpty(clamped) ? CGRectNull : clamped;
@@ -122,14 +202,18 @@ static CIImage *ClipyFaceMask(CGRect face, CGRect bounds) {
     return [[gradient.outputImage imageByApplyingTransform:ellipse] imageByCroppingToRect:bounds];
 }
 
+// Touch up, Auto lighting and the decorative frame. `camera` is the frame as
+// captured, which the face is found and metered in; `input` is the frame to
+// change, whose background may already be replaced (premultiplied where it is
+// transparent). Both have the same size and stride.
+//
 // `touchUp` is 0 (off) to 1; `exposureGain` is the brightness multiplier to
-// apply (1 = none); `lumaOut`, when non-NULL, receives the face-weighted
+// apply (1 = none); `frameColor` is the RGB of a frame in the person's own
+// colour; `lumaOut`, when non-NULL, receives the face-weighted
 // luminance (0..1) before exposure so the caller can ease the next gain.
-int clipy_camera_effect(void *faceState, const unsigned char *input, size_t width, size_t height,
-                        size_t stride, unsigned char *output, size_t outputStride,
-                        int mode, int canvas, int frame, unsigned int canvasRgb, bool opaque,
-                        const unsigned char *backgroundPixels, size_t backgroundWidth, size_t backgroundHeight,
-                        float touchUp, float exposureGain, float *lumaOut) {
+int clipy_camera_effect(void *faceState, const unsigned char *camera, const unsigned char *input,
+                        size_t width, size_t height, size_t stride, unsigned char *output, size_t outputStride,
+                        int frame, const unsigned char *frameColor, bool opaque, float touchUp, float exposureGain, float *lumaOut) {
     @autoreleasepool {
         if (!faceState) return 2;
         CGColorSpaceRef colorSpace = NULL;
@@ -138,66 +222,16 @@ int clipy_camera_effect(void *faceState, const unsigned char *input, size_t widt
             static dispatch_once_t once;
             dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}]; });
             colorSpace = CGColorSpaceCreateDeviceRGB();
-            NSData *bytes = [NSData dataWithBytesNoCopy:(void *)input length:stride * height freeWhenDone:NO];
+            NSData *cameraBytes = [NSData dataWithBytesNoCopy:(void *)camera length:stride * height freeWhenDone:NO];
+            NSData *inputBytes = [NSData dataWithBytesNoCopy:(void *)input length:stride * height freeWhenDone:NO];
             CGRect bounds = CGRectMake(0, 0, width, height);
-            CIImage *source = [CIImage imageWithBitmapData:bytes bytesPerRow:stride
+            CIImage *source = [CIImage imageWithBitmapData:cameraBytes bytesPerRow:stride
                 size:bounds.size format:kCIFormatRGBA8 colorSpace:colorSpace];
-            CIImage *result = source;
+            CIImage *result = [CIImage imageWithBitmapData:inputBytes bytesPerRow:stride
+                size:bounds.size format:kCIFormatRGBA8 colorSpace:colorSpace];
             CGRect face = CGRectNull;
             if (touchUp > 0.0f || lumaOut != NULL) {
                 face = ClipyFaceRect((__bridge ClipyFaceState *)faceState, source, bounds, lumaOut != NULL);
-            }
-            if (mode != 0) {
-                NSMutableDictionary *local = NSThread.currentThread.threadDictionary;
-                VNGeneratePersonSegmentationRequest *request = local[@"clipy.personSegmentation"];
-                if (!request) {
-                    request = [VNGeneratePersonSegmentationRequest new];
-                    request.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
-                    request.outputPixelFormat = kCVPixelFormatType_OneComponent8;
-                    local[@"clipy.personSegmentation"] = request;
-                }
-                CGFloat scale = MIN(1.0, 640.0 / MAX(width, height));
-                CIImage *analysis = [source imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
-                VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCIImage:analysis options:@{}];
-                NSError *error = nil;
-                if (![handler performRequests:@[request] error:&error] || request.results.count == 0) {
-                    return 1;
-                }
-                CIImage *mask = [CIImage imageWithCVPixelBuffer:request.results.firstObject.pixelBuffer];
-                mask = [mask imageByApplyingTransform:CGAffineTransformMakeScale(width / mask.extent.size.width, height / mask.extent.size.height)];
-                CIImage *background;
-                if (mode == 1) {
-                    background = [[[source imageByClampingToExtent]
-                        imageByApplyingFilter:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey: @(MAX(width, height) * 0.075)}]
-                        imageByCroppingToRect:bounds];
-                } else {
-                    CIColor *color = [CIColor colorWithRed:0 green:0 blue:0 alpha:0];
-                    if (canvas == 1 || (canvas == 0 && opaque)) color = [CIColor colorWithRed:0.039 green:0.051 blue:0.086 alpha:1];
-                    if (canvas == 2) color = [CIColor colorWithRed:0.980 green:0.965 blue:0.941 alpha:1];
-                    // Solid colour mat: 0xRRGGBB packed by the Rust side.
-                    if (canvas == 8) color = [CIColor colorWithRed:((canvasRgb >> 16) & 0xff) / 255.0
-                                                             green:((canvasRgb >> 8) & 0xff) / 255.0
-                                                              blue:(canvasRgb & 0xff) / 255.0 alpha:1];
-                    background = [[CIImage imageWithColor:color] imageByCroppingToRect:bounds];
-                    if (canvas == 3) {
-                        background = [[CIFilter filterWithName:@"CILinearGradient" withInputParameters:@{
-                            @"inputPoint0": [CIVector vectorWithX:0 Y:0], @"inputPoint1": [CIVector vectorWithX:width Y:height],
-                            @"inputColor0": [CIColor colorWithRed:1 green:0.30 blue:0.16],
-                            @"inputColor1": [CIColor colorWithRed:1 green:0.69 blue:0.13]
-                        }].outputImage imageByCroppingToRect:bounds];
-                    }
-                }
-                if (mode == 2 && backgroundPixels && backgroundWidth && backgroundHeight) {
-                    NSData *pixels = [NSData dataWithBytesNoCopy:(void *)backgroundPixels length:backgroundWidth * backgroundHeight * 4 freeWhenDone:NO];
-                    CIImage *custom = [CIImage imageWithBitmapData:pixels bytesPerRow:backgroundWidth * 4 size:CGSizeMake(backgroundWidth, backgroundHeight) format:kCIFormatRGBA8 colorSpace:colorSpace];
-                    CGFloat factor = MAX((CGFloat)width / backgroundWidth, (CGFloat)height / backgroundHeight);
-                    custom = [custom imageByApplyingTransform:CGAffineTransformMakeScale(factor, factor)];
-                    custom = [custom imageByApplyingTransform:CGAffineTransformMakeTranslation((width - custom.extent.size.width) / 2, (height - custom.extent.size.height) / 2)];
-                    background = [custom imageByCroppingToRect:bounds];
-                }
-                result = [source imageByApplyingFilter:@"CIBlendWithMask" withInputParameters:@{
-                    kCIInputBackgroundImageKey: background, kCIInputMaskImageKey: mask
-                }];
             }
             if (touchUp > 0.0f && !CGRectIsNull(face)) {
                 // Noise reduction preserves strong edges far better than a
@@ -273,9 +307,10 @@ int clipy_camera_effect(void *faceState, const unsigned char *input, size_t widt
             }
             [context render:result toBitmap:output rowBytes:outputStride bounds:bounds format:kCIFormatRGBA8 colorSpace:colorSpace];
             if (opaque && frame != 0) {
-                size_t border = MAX(3, MIN(width, height) / (frame >= 4 ? 18 : 80));
+                size_t border = MAX(3, MIN(width, height) / (frame >= 4 && frame <= 6 ? 18 : 80));
                 const unsigned char colors[3][3] = {{255, 77, 41}, {238, 240, 245}, {255, 176, 32}};
-                const unsigned char *color = colors[MIN(frame, 3) - 1];
+                // 7 is `Frame::Solid`, the person's own colour.
+                const unsigned char *color = frame == 7 ? frameColor : colors[MIN(frame, 3) - 1];
                 for (size_t y = 0; y < height; y++) {
                     for (size_t x = 0; x < width; x++) {
                         if (x < border || x >= width - border || y < border || y >= height - border) {

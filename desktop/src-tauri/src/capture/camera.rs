@@ -18,6 +18,11 @@ use crate::native_webcam::{
     EVENT_NATIVE_WEBCAM_START, EVENT_NATIVE_WEBCAM_STOP,
 };
 
+/// Frames closer together than this are skipped, which holds a 60 fps camera
+/// to 30. Well under a 30 fps camera's 33 ms, because frames reach the app a
+/// few milliseconds early or late, and a tighter limit drops good ones.
+const MIN_FRAME_GAP: Duration = Duration::from_millis(25);
+
 static ACTIVE_DEVICE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 pub fn is_active() -> bool {
@@ -125,7 +130,7 @@ impl CameraCapturer {
                 }
                 let now = Instant::now();
                 if last_frame.is_some_and(|last: Instant| {
-                    now.duration_since(last) < Duration::from_millis(32)
+                    now.duration_since(last) < MIN_FRAME_GAP
                 }) {
                     return;
                 }

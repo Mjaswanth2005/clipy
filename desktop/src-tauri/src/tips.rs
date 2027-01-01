@@ -21,7 +21,7 @@
 //!   dropped. The tip stays unseen, so the same moment offers it again.
 //! - At least `SPACING_SECS` between two cards, across launches
 //!   (`tips_last_shown`). Only an urgent tip (`TipId::urgent`: how to stop
-//!   a hands-free take, and that an update changed the Do key) skips the
+//!   a hands-free take, and that an update changed a key) skips the
 //!   spacing.
 //! - The triggers (`talk::tip_triggers`) offer at most one tip per moment,
 //!   and none in the middle of a take except how to stop it.
@@ -90,6 +90,9 @@ pub(crate) enum TipId {
     /// An update changed the Do key of somebody who never picked one
     /// (`talk::do_key_moved`): the new one.
     DoKey,
+    /// Windows: an update changed the keys that dictate and show for somebody
+    /// who had the defaults (`talk::talk_keys_moved`): the new ones.
+    TalkKeys,
     /// The first screen recording started: how to stop, pause and point.
     RecordStart,
     /// The first recording finished: where it is and how to hand it to an
@@ -98,7 +101,7 @@ pub(crate) enum TipId {
 }
 
 impl TipId {
-    pub(crate) const ALL: [TipId; 12] = [
+    pub(crate) const ALL: [TipId; 13] = [
         TipId::TalkIntro,
         TipId::TalkHandsFree,
         TipId::TalkHandsFreeStop,
@@ -109,6 +112,7 @@ impl TipId {
         TipId::ClipboardHistory,
         TipId::DoLanguages,
         TipId::DoKey,
+        TipId::TalkKeys,
         TipId::RecordStart,
         TipId::RecordDone,
     ];
@@ -125,15 +129,16 @@ impl TipId {
             TipId::ClipboardHistory => "clipboardHistory",
             TipId::DoLanguages => "doLanguages",
             TipId::DoKey => "doKey",
+            TipId::TalkKeys => "talkKeys",
             TipId::RecordStart => "recordStart",
             TipId::RecordDone => "recordDone",
         }
     }
 
     /// Skips the spacing between cards: how to stop a hands-free take, and
-    /// that the Do key changed, which someone may need to know right now.
+    /// that a key changed, which someone may need to know right now.
     pub(crate) fn urgent(self) -> bool {
-        matches!(self, TipId::TalkHandsFreeStop | TipId::DoKey)
+        matches!(self, TipId::TalkHandsFreeStop | TipId::DoKey | TipId::TalkKeys)
     }
 
     pub(crate) fn parse(id: &str) -> Option<TipId> {
@@ -269,7 +274,7 @@ fn action_for(tip: TipId, show_key: TalkKey, recording_local: bool) -> Option<&'
         TipId::DictateLearns => Some("openDictionary"),
         TipId::ClipboardHistory => Some("openClipboard"),
         TipId::DoLanguages => Some("getLanguages"),
-        TipId::DoKey => Some("openShortcuts"),
+        TipId::DoKey | TipId::TalkKeys => Some("openShortcuts"),
         TipId::RecordDone if recording_local => Some("openLibrary"),
         _ => None,
     }
@@ -1125,6 +1130,7 @@ mod tests {
             Some("getLanguages")
         );
         assert_eq!(action_for(TipId::DoKey, TalkKey::Off, true), Some("openShortcuts"));
+        assert_eq!(action_for(TipId::TalkKeys, TalkKey::AltWin, true), Some("openShortcuts"));
         assert_eq!(
             action_for(TipId::RecordDone, TalkKey::RightShift, true),
             Some("openLibrary")
@@ -1162,7 +1168,7 @@ mod tests {
     #[test]
     fn only_how_to_stop_hands_free_and_a_new_do_key_are_urgent() {
         for tip in TipId::ALL {
-            let urgent = [TipId::TalkHandsFreeStop, TipId::DoKey].contains(&tip);
+            let urgent = [TipId::TalkHandsFreeStop, TipId::DoKey, TipId::TalkKeys].contains(&tip);
             assert_eq!(tip.urgent(), urgent, "{tip:?}");
         }
     }

@@ -467,6 +467,24 @@ function DoKeyArt({ tip, t }: ArtProps) {
   );
 }
 
+function TalkKeysArt({ tip, t }: ArtProps) {
+  const keys = [
+    { key: tip.dictateKey, name: t("shortcuts.talk.dictateLabel") },
+    { key: tip.showKey, name: t("shortcuts.talk.label") },
+  ].filter(({ key }) => hasKey(key));
+  return (
+    <div className="tip-stage" style={{ gap: 22 }}>
+      {keys.map(({ key, name }) => (
+        <div key={key} className="tip-col" style={{ gap: 8 }}>
+          <TalkKey keyName={key} platform={tip.platform} t={t} anim="hold" />
+          <span className="tip-word">{name}</span>
+        </div>
+      ))}
+      {keys.length === 0 && <Key main="?" dashed />}
+    </div>
+  );
+}
+
 function ClipboardArt({ tip, hotkeys, t }: ArtProps) {
   const caps = hotkeys.clipboard ? hotkeyCaps(hotkeys.clipboard, tip.platform) : [];
   return (
@@ -611,6 +629,9 @@ export function TipArt(props: ArtProps) {
       break;
     case "doKey":
       art = <DoKeyArt {...props} />;
+      break;
+    case "talkKeys":
+      art = <TalkKeysArt {...props} />;
       break;
     case "recordStart":
       art = <RecordStartArt {...props} />;

@@ -18,9 +18,14 @@ pub const MAX_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
 /// One client for every provider call. Redirects are refused: requests carry
 /// the user's key in headers, and a redirect must not take it to another host.
 pub(crate) fn client() -> Result<Client> {
+    client_connecting_within(Duration::from_secs(30))
+}
+
+/// [`client`] with its own limit on the wait for a connection.
+pub(crate) fn client_connecting_within(connect: Duration) -> Result<Client> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(30))
+        .connect_timeout(connect)
         // Long enough to upload an hour of WAV on a slow link and wait for the answer.
         .timeout(Duration::from_secs(60 * 60))
         .user_agent(concat!("clipy-local-stt/", env!("CARGO_PKG_VERSION")))
@@ -109,25 +114,28 @@ pub(crate) fn request_json_retrying(
 /// answers are `{err_code, err_msg}` written by Clipy for the user (sign in,
 /// rate limits, monthly minutes), never transcript text, so the message is
 /// read and shown. Anything else about the answer stays unread.
+///
+/// The HTTP status of an error answer comes beside the error, which leaves it
+/// out of what the user reads.
 pub(crate) fn request_json_retrying_clipy(
     cancel: &CancelToken,
     build: impl FnMut() -> Result<RequestBuilder>,
-) -> Result<serde_json::Value> {
+) -> std::result::Result<serde_json::Value, (Option<u16>, SttError)> {
     const PROVIDER: &str = "Clipy";
-    let res = send_retrying(PROVIDER, cancel, build)?;
+    let res = send_retrying(PROVIDER, cancel, build).map_err(|error| (None, error))?;
     let status = res.status().as_u16();
     if res.status().is_success() {
-        return read_json(PROVIDER, res, cancel, MAX_RESPONSE_BYTES);
+        return read_json(PROVIDER, res, cancel, MAX_RESPONSE_BYTES).map_err(|error| (None, error));
     }
     let message = clipy_error_message(res);
-    cancel.check()?;
-    Err(ProviderError::new(
+    cancel.check().map_err(|error| (None, error))?;
+    let error = ProviderError::new(
         PROVIDER,
         None,
         Some(&clipy_error_detail(status, message.as_deref())),
     )
-    .transient_if(crate::error::transient_status(status))
-    .into())
+    .transient_if(crate::error::transient_status(status));
+    Err((Some(status), error.into()))
 }
 
 /// Clipy's `err_msg` from an error answer: at most 4 KB read, one line, at

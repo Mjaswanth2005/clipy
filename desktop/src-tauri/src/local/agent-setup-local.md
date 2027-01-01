@@ -12,6 +12,11 @@ with its own file and image tools.
 - Do not send this path to tools that expect a hosted recording link or ID:
   this recording exists only in this folder.
 
+- To cut it when the user asks: `clipy edit <this file> --read` prints its
+  numbered lines, and `clipy edit <this file> --silences --ums --cut 1-3` saves
+  a shorter copy on this computer. The original stays. Clipy Local has to be
+  open, and the command comes with the Clipy CLI (below).
+
 ### Make more recordings
 
 - Record with Clipy Local, the app that saved this file. Its settings choose

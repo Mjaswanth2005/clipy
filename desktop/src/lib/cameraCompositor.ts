@@ -3,16 +3,19 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { resolveResource } from "@tauri-apps/api/path";
 import { auroraBackground, dunesBackground, studioBackground } from "../assets/backgrounds";
 import { readCameraBackground, type CameraEffects } from "./cameraEffects";
-import { MaskRefiner } from "./maskRefiner";
+import { CameraMatte, MASK_SIZE } from "./cameraMatte";
 
 /**
  * Windows counterpart of camera_effects.m. The camera bubble has no native
- * pipeline there, so person segmentation (MediaPipe) and compositing run in
- * the webview with the same geometry and colours as the macOS effect.
+ * pipeline there, so MediaPipe finds the person in the webview and the camera
+ * matte cuts them out, with the same geometry and colours as on macOS.
  */
 
-// Same analysis bound as the macOS Vision pass.
-const ANALYSIS_MAX = 640;
+// The macOS preview's limit too: more pixels than the bubble ever shows.
+const COMPOSITE_MAX = 960;
+// The model looks at a copy at least this large, however small the bubble is.
+const CAPTURE_MIN = 640;
+const BLUR_SHARE = 0.035;
 const INK = "rgb(10, 13, 22)";
 const CREAM = "rgb(250, 246, 240)";
 const IMAGES: Partial<Record<CameraEffects["canvas"], string>> = {
@@ -22,18 +25,19 @@ const IMAGES: Partial<Record<CameraEffects["canvas"], string>> = {
 };
 
 export class CameraCompositor {
-  readonly #analysis = document.createElement("canvas");
-  readonly #mask = document.createElement("canvas");
-  readonly #person = document.createElement("canvas");
+  readonly #capture = canvas();
+  readonly #model = canvas();
+  readonly #frame = canvas();
   readonly #output = document.createElement("canvas");
-  #maskPixels: ImageData | null = null;
-  readonly #refiner = new MaskRefiner();
   #lastTimestamp = 0;
   #effects: CameraEffects | null = null;
   #image: CanvasImageSource | null = null;
   #prepareToken = 0;
 
-  private constructor(private readonly segmenter: ImageSegmenter) {}
+  private constructor(
+    private readonly segmenter: ImageSegmenter,
+    private readonly matte: CameraMatte,
+  ) {}
 
   static async create(): Promise<CameraCompositor> {
     const [wasmLoaderPath, wasmBinaryPath, modelAssetPath] = await Promise.all(
@@ -41,6 +45,7 @@ export class CameraCompositor {
         resolveResource(`segmentation/${file}`).then((path) => convertFileSrc(path)),
       ),
     );
+    const matte = await CameraMatte.load();
     const segmenter = await ImageSegmenter.createFromOptions(
       { wasmLoaderPath, wasmBinaryPath },
       {
@@ -50,7 +55,7 @@ export class CameraCompositor {
         outputCategoryMask: false,
       },
     );
-    return new CameraCompositor(segmenter);
+    return new CameraCompositor(segmenter, matte);
   }
 
   /** Loads the canvas image for `effects`; the latest call wins. */
@@ -62,81 +67,76 @@ export class CameraCompositor {
     this.#image = image;
   }
 
-  /** Composites one frame at `width` × `height`, the video scaled uniformly. */
+  /**
+   * Composites the current camera frame for a `width` × `height` view, the
+   * video scaled uniformly. The result may be smaller, so use its own size.
+   */
   render(video: HTMLVideoElement, width: number, height: number): HTMLCanvasElement {
     const effects = this.#effects;
-    const output = sized(this.#output, width, height);
-    const context = output.getContext("2d");
-    if (!effects || !context) throw new Error("Camera compositor is not ready");
+    if (!effects) throw new Error("Camera compositor is not ready");
 
-    const mask = this.#segment(video, Math.max(width, height));
-    const person = sized(this.#person, width, height);
-    const personContext = person.getContext("2d")!;
-    personContext.globalCompositeOperation = "copy";
-    personContext.drawImage(video, 0, 0, width, height);
-    personContext.globalCompositeOperation = "destination-in";
-    personContext.drawImage(mask, 0, 0, width, height);
-    personContext.globalCompositeOperation = "source-over";
+    // The video is read once. Read again, it may already show a later frame,
+    // and the mask would be that much out of step with the picture.
+    const longest = Math.max(video.videoWidth, video.videoHeight);
+    const wanted = Math.min(COMPOSITE_MAX, Math.max(width, height));
+    const captured = Math.min(1, Math.max(CAPTURE_MIN, wanted) / longest);
+    const capture = sized(this.#capture, Math.round(video.videoWidth * captured), Math.round(video.videoHeight * captured));
+    context2d(capture).drawImage(video, 0, 0, capture.width, capture.height);
 
-    context.clearRect(0, 0, width, height);
-    this.#drawBackground(context, video, width, height, effects);
-    context.drawImage(person, 0, 0);
+    const scale = Math.min(1, wanted / Math.max(width, height));
+    const frame = sized(this.#frame, Math.max(16, Math.round(width * scale)), Math.max(16, Math.round(height * scale)));
+    const frameContext = context2d(frame);
+    frameContext.drawImage(capture, 0, 0, frame.width, frame.height);
+
+    // VIDEO mode requires strictly increasing timestamps.
+    const now = Math.max(performance.now(), this.#lastTimestamp + 1);
+    this.#lastTimestamp = now;
+    const pixels = this.matte.composite(
+      frameContext.getImageData(0, 0, frame.width, frame.height).data,
+      frame.width,
+      frame.height,
+      now,
+      effects.background === "blur" ? BLUR_SHARE : 0,
+      (region, mask) => {
+        const [across, down] = [capture.width / frame.width, capture.height / frame.height];
+        this.#segment(capture, region.x * across, region.y * down, region.width * across, region.height * down, mask);
+      },
+    );
+    frameContext.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0);
+    if (effects.background === "blur") return frame;
+
+    const output = sized(this.#output, frame.width, frame.height);
+    const context = output.getContext("2d")!;
+    context.clearRect(0, 0, output.width, output.height);
+    this.#drawCanvas(context, output.width, output.height, effects);
+    context.drawImage(frame, 0, 0);
     return output;
   }
 
   close() {
     this.segmenter.close();
+    this.matte.close();
   }
 
-  /** `displaySize` is the composite's longest side; refining beyond it is wasted work. */
-  #segment(video: HTMLVideoElement, displaySize: number): HTMLCanvasElement {
-    const longest = Math.max(video.videoWidth, video.videoHeight);
-    const scale = Math.min(1, Math.min(ANALYSIS_MAX, Math.max(displaySize, 256)) / longest);
-    const analysis = sized(this.#analysis, Math.round(video.videoWidth * scale), Math.round(video.videoHeight * scale));
-    const analysisContext = analysis.getContext("2d", { willReadFrequently: true })!;
-    analysisContext.drawImage(video, 0, 0, analysis.width, analysis.height);
-
-    // VIDEO mode requires strictly increasing timestamps.
-    this.#lastTimestamp = Math.max(performance.now(), this.#lastTimestamp + 1);
-    const result = this.segmenter.segmentForVideo(analysis, this.#lastTimestamp);
+  /** Fills `out` with the person mask of a part of `source`. */
+  #segment(source: HTMLCanvasElement, x: number, y: number, width: number, height: number, out: Uint8Array) {
+    const model = sized(this.#model, MASK_SIZE, MASK_SIZE);
+    context2d(model).drawImage(source, x, y, width, height, 0, 0, MASK_SIZE, MASK_SIZE);
+    this.#lastTimestamp += 1;
+    const result = this.segmenter.segmentForVideo(model, this.#lastTimestamp);
     try {
       const confidence = result.confidenceMasks?.[0];
-      if (!confidence) throw new Error("Segmentation returned no mask");
-      const mask = sized(this.#mask, confidence.width, confidence.height);
-      const maskContext = mask.getContext("2d")!;
-      if (this.#maskPixels?.width !== mask.width || this.#maskPixels.height !== mask.height) {
-        this.#maskPixels = maskContext.createImageData(mask.width, mask.height);
+      if (!confidence || confidence.width !== MASK_SIZE || confidence.height !== MASK_SIZE) {
+        throw new Error("Segmentation returned no mask");
       }
-      const pixels = this.#maskPixels.data;
       const values = confidence.getAsFloat32Array();
-      if (mask.width === analysis.width && mask.height === analysis.height) {
-        const frame = analysisContext.getImageData(0, 0, analysis.width, analysis.height).data;
-        this.#refiner.refine(values, frame, mask.width, mask.height, this.#lastTimestamp, pixels);
-      } else {
-        for (let i = 0; i < values.length; i++) pixels[i * 4 + 3] = values[i] * 255;
-      }
-      maskContext.putImageData(this.#maskPixels, 0, 0);
-      return mask;
+      for (let i = 0; i < values.length; i++) out[i] = values[i] * 255 + 0.5;
     } finally {
       result.close();
     }
   }
 
-  #drawBackground(
-    context: CanvasRenderingContext2D,
-    video: HTMLVideoElement,
-    width: number,
-    height: number,
-    effects: CameraEffects,
-  ) {
-    if (effects.background === "blur") {
-      const radius = Math.max(width, height) * 0.035;
-      // Overdraw past the edges so the blur does not fade out there (CI clamps to extent).
-      context.filter = `blur(${radius}px)`;
-      context.drawImage(video, -2 * radius, -2 * radius, width + 4 * radius, height + 4 * radius);
-      context.filter = "none";
-      return;
-    }
+  #drawCanvas(context: CanvasRenderingContext2D, width: number, height: number, effects: CameraEffects) {
     switch (effects.canvas) {
       case "transparent":
         return;
@@ -182,6 +182,19 @@ async function loadCanvasImage(canvas: CameraEffects["canvas"]): Promise<CanvasI
   image.src = url;
   await image.decode();
   return image;
+}
+
+/** A canvas whose pixels are read back every frame. */
+function canvas(): HTMLCanvasElement {
+  const element = document.createElement("canvas");
+  element.getContext("2d", { willReadFrequently: true });
+  return element;
+}
+
+function context2d(element: HTMLCanvasElement): CanvasRenderingContext2D {
+  const context = element.getContext("2d");
+  if (!context) throw new Error("Camera compositor has no canvas");
+  return context;
 }
 
 function sized(canvas: HTMLCanvasElement, width: number, height: number): HTMLCanvasElement {

@@ -80,7 +80,7 @@ pub(crate) enum Card {
         of: Option<u32>,
     },
     Ended {
-        /// `done`, `question`, `limit`, `stopped`, `lost` or `failed`, and for
+        /// `done`, `question`, `limit`, `stopped`, `lost`, `someFailed` or `failed`, and for
         /// words that taught something `taught` or `notTaught`.
         how: &'static str,
         summary: String,
@@ -96,6 +96,14 @@ pub(crate) enum Card {
         saving: super::saved::Saving,
         /// A saved task that did not fit any more: an AI can do the rest.
         finish: bool,
+        /// A test script: what came of each step.
+        script: Vec<super::script::ScriptLine>,
+        /// Whether its result can go to its page on Clipy.
+        sending: super::results::Sending,
+        /// It did more than scroll or press a key, so its card stays while Do
+        /// mode listens for the next task.
+        #[serde(skip)]
+        worth_a_look: bool,
     },
 }
 
@@ -159,23 +167,44 @@ pub(crate) fn card_shown_at() -> Option<Instant> {
 /// one's result stays in view.
 pub(crate) fn listening(app: &AppHandle) {
     let hands_free = crate::do_mode::on();
-    let last = ui().filter(|_| hands_free).and_then(|ui| match ui.card {
-        Some(Card::Ended { summary, .. }) => Some(summary),
-        _ => None,
-    });
+    let last = ui().filter(|_| hands_free);
     // Said to a run that is at work: it waits, and is shown again after.
     let at_work = super::take_begins();
     *BEHIND.lock() = ui().filter(|_| at_work);
-    set(
-        app,
-        Some(Ui {
-            hands_free,
-            line: last.unwrap_or_default(),
-            ..Ui::default()
-        }),
-    );
+    set(app, Some(while_listening(hands_free, last)));
     if !at_work {
         super::prepare_to_run(app);
+    }
+}
+
+/// Pure: what the next take begins with. The card of the last task stays above
+/// the bar when there is something to do with it: save it, or see it. A scroll
+/// or a key press only leaves its line in the bar.
+fn while_listening(hands_free: bool, last: Option<Ui>) -> Ui {
+    let mut next = Ui {
+        hands_free,
+        ..Ui::default()
+    };
+    let Some(Ui { task, card: Some(card), .. }) = last else {
+        return next;
+    };
+    match card {
+        Card::Ended { worth_a_look: true, .. } => {
+            next.task = task;
+            next.card = Some(card);
+        }
+        Card::Ended { summary, .. } => next.line = summary,
+        _ => {}
+    }
+    next
+}
+
+/// The person is done with the card of the run that ended.
+pub(crate) fn dismiss(app: &AppHandle) {
+    if ui().is_some_and(|ui| of_a_take(&ui)) {
+        update(app, |ui| ui.card = None);
+    } else {
+        set(app, None);
     }
 }
 
@@ -233,10 +262,16 @@ pub(crate) fn heard(app: &AppHandle) {
 /// The take is over. A run its words started keeps the companion.
 pub(crate) fn take_ended(app: &AppHandle) {
     super::take_ended(app);
-    let of_the_take = ui().is_some_and(|ui| of_a_take(&ui));
-    if of_the_take && !show_run(app) {
+    let Some(ui) = ui().filter(of_a_take) else { return };
+    if !show_run(app) {
         super::drop_prepared();
-        set(app, None);
+        // Nothing was said, so the last task's card is still the news.
+        let last = ui.card.is_some().then_some(Ui {
+            phase: Phase::Done,
+            hands_free: false,
+            ..ui
+        });
+        set(app, last);
     }
 }
 
@@ -309,7 +344,7 @@ pub(crate) fn card_height(app: &AppHandle, height: f64) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = handle.get_webview_window(CARD) {
-            let _ = put(&handle, &window, (CARD_WIDTH, *CARD_HEIGHT.lock()));
+            let _ = put(&handle, &window, CARD, (CARD_WIDTH, *CARD_HEIGHT.lock()));
         }
     });
 }
@@ -345,7 +380,7 @@ fn wants(label: &str) -> bool {
     let ui = UI.lock();
     let card = ui.as_ref().is_some_and(|ui| ui.card.is_some());
     match label {
-        COMPANION => ui.is_some() && !card,
+        COMPANION => ui.as_ref().is_some_and(|ui| !card || of_a_take(ui)),
         CARD => card,
         _ => false,
     }
@@ -400,14 +435,15 @@ fn sync_window(app: &AppHandle, label: &'static str) -> Result<(), String> {
             return window.hide().map_err(|e| e.to_string());
         }
         if window.is_visible().unwrap_or(false) {
-            return Ok(());
+            // The card moves up when the bar comes back under it.
+            return if label == CARD { put(&app, &window, label, size(label)) } else { Ok(()) };
         }
-        put(&app, &window, size(label))?;
+        put(&app, &window, label, size(label))?;
         prepare(&window, label != CARD)?;
         let _ = app.emit_to(label, EVENT_UI, &*UI.lock());
         window.show().map_err(|e| format!("show {label}: {e}"))?;
         // Some X window managers place a window when it is mapped.
-        put(&app, &window, size(label))
+        put(&app, &window, label, size(label))
     })
 }
 
@@ -433,7 +469,7 @@ fn prepare(window: &WebviewWindow, click_through: bool) -> Result<(), String> {
 
 /// Bottom centre of the display the run works on, or the top when that would
 /// cover the place of the next step. Main thread.
-fn put(app: &AppHandle, window: &WebviewWindow, size: (f64, f64)) -> Result<(), String> {
+fn put(app: &AppHandle, window: &WebviewWindow, label: &str, size: (f64, f64)) -> Result<(), String> {
     let target = SHOWN_MARKS.lock().as_ref().and_then(|marks| marks.target);
     let Some(monitor) = monitor_for(app, target.map(Bounds::center)) else {
         return Ok(());
@@ -449,7 +485,7 @@ fn put(app: &AppHandle, window: &WebviewWindow, size: (f64, f64)) -> Result<(), 
             f64::from(work.size.height),
         ),
         (size.0 * scale, size.1 * scale),
-        MARGIN * scale,
+        (MARGIN + if label == CARD && wants(COMPANION) { COMPANION_SIZE.1 } else { 0.0 }) * scale,
         target.map(|t| (t.x * to_physical, t.y * to_physical, t.w * to_physical, t.h * to_physical)),
     );
     let position = tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32);
@@ -619,6 +655,7 @@ fn sync_marks(app: &AppHandle) -> Result<(), String> {
                     let _ = put(
                         &app,
                         &above,
+                        label,
                         if label == CARD { (CARD_WIDTH, *CARD_HEIGHT.lock()) } else { COMPANION_SIZE },
                     );
                 }
@@ -652,6 +689,36 @@ mod tests {
         assert_eq!(spot(WORK, size, 28.0, Some(WORK)), (510.0, 692.0));
         // Beside it is fine.
         assert_eq!(spot(WORK, size, 28.0, Some((0.0, 760.0, 80.0, 30.0))), (510.0, 692.0));
+    }
+
+    #[test]
+    fn a_finished_card_stays_while_do_mode_listens() {
+        let ended = |worth_a_look| Ui {
+            phase: Phase::Done,
+            task: "Open the pricing page".into(),
+            card: Some(Card::Ended {
+                how: "done",
+                summary: "Pressed Pricing.".into(),
+                steps: Vec::new(),
+                recording: true,
+                guide: false,
+                note: None,
+                again_at_ms: None,
+                saving: crate::act::saved::Saving::Offer,
+                finish: false,
+                script: Vec::new(),
+                sending: crate::act::results::Sending::No,
+                worth_a_look,
+            }),
+            ..Ui::default()
+        };
+        let next = while_listening(true, Some(ended(true)));
+        assert_eq!(next.phase, Phase::Listening);
+        assert_eq!((next.card, next.task.as_str()), (ended(true).card, "Open the pricing page"));
+        // A scroll only leaves its line.
+        let next = while_listening(true, Some(ended(false)));
+        assert_eq!((next.card, next.line.as_str()), (None, "Pressed Pricing."));
+        assert_eq!(while_listening(false, None), Ui::default());
     }
 
     #[test]

@@ -149,6 +149,12 @@ impl Pcm16k {
         &self.out
     }
 
+    /// Takes the first `n` samples out, which makes room for as many.
+    pub(crate) fn take(&mut self, n: usize) -> Vec<f32> {
+        let rest = self.out.split_off(n.min(self.out.len()));
+        std::mem::replace(&mut self.out, rest)
+    }
+
     /// The samples, and whether the cap cut any off.
     pub(crate) fn finish(mut self) -> (Vec<f32>, bool) {
         self.flush();

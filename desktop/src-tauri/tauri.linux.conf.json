@@ -81,6 +81,7 @@
       "appimage": {
         "bundleMediaFramework": true,
         "files": {
+          "/usr/lib/libjack.so.0": "/usr/lib/x86_64-linux-gnu/libjack.so.0",
           "/usr/share/mime/packages/clipy-local.xml": "linux/clipy-local-mime.xml",
           "/usr/share/icons/hicolor/scalable/apps/clipy-local.svg": "app-icon.svg",
           "/usr/share/mime/packages/clipy.xml": null,

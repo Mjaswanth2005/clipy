@@ -931,7 +931,7 @@ fn poll_loop(
                             pressed,
                         } => {
                             if let Some((slot, held)) =
-                                linux_key_edges.apply(keycode, kind, pressed)
+                                linux_key_edges.apply(keycode, kind, pressed, crate::talk::right_ctrl_dictates())
                             {
                                 last_keys[slot] = held;
                             }
@@ -1171,7 +1171,7 @@ fn poll_loop(
                             kind,
                             pressed,
                         } => {
-                            let Some((slot, held)) = linux_key_edges.apply(keycode, kind, pressed)
+                            let Some((slot, held)) = linux_key_edges.apply(keycode, kind, pressed, crate::talk::right_ctrl_dictates())
                             else {
                                 continue;
                             };
@@ -2827,28 +2827,38 @@ pub(crate) fn current_control_key_active() -> bool {
 }
 
 /// Flare on Windows: bare Control, with Windows-key chords excluded the way
-/// macOS excludes Command chords.
+/// macOS excludes Command chords. Not the Windows key of Alt+Win while that is
+/// held to show: Control points in every Show take. Not Right Ctrl while it
+/// dictates.
 #[cfg(target_os = "windows")]
 pub(crate) fn current_control_key_active() -> bool {
-    use device_query::Keycode;
-    let keys = held_keys();
-    keys.iter()
-        .any(|key| matches!(key, Keycode::LControl | Keycode::RControl))
-        && !keys
-            .iter()
-            .any(|key| matches!(key, Keycode::LMeta | Keycode::RMeta))
+    windows_flare_held(&held_keys(), crate::talk::shows_with_win(), crate::talk::right_ctrl_dictates())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_flare_held(keys: &[device_query::Keycode], shows_with_win: bool, right_dictates: bool) -> bool {
+    use device_query::Keycode::*;
+    let has = |key| keys.contains(&key);
+    let control = has(LControl) || (has(RControl) && !right_dictates);
+    control && (!(has(LMeta) || has(RMeta)) || (shows_with_win && (has(LAlt) || has(RAlt))))
 }
 
 /// Flare on Linux: bare Control, with Super chords excluded the way macOS
-/// excludes Command chords.
+/// excludes Command chords. Not Right Control while it dictates.
 #[cfg(target_os = "linux")]
 pub(crate) fn current_control_key_active() -> bool {
-    use linux_input::KeyKind;
     let Some(keys) = linux_input::held_keys() else {
         return false;
     };
-    keys.iter().any(|(_, kind)| *kind == KeyKind::Control)
-        && !keys.iter().any(|(_, kind)| *kind == KeyKind::Super)
+    linux_flare_held(keys.iter().map(|(_, kind)| *kind), crate::talk::right_ctrl_dictates())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_flare_held(kinds: impl Iterator<Item = linux_input::KeyKind> + Clone, right_dictates: bool) -> bool {
+    use linux_input::KeyKind;
+    kinds.clone().any(|kind| kind == KeyKind::Control || (kind == KeyKind::RightControl && !right_dictates))
+        && !kinds.clone().any(|kind| kind == KeyKind::Super)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -2948,13 +2958,13 @@ fn pointer_keys_from_kinds(
 ) -> PointerKeys {
     use linux_input::KeyKind;
     let has = |wanted: &[KeyKind]| kinds.clone().any(|kind| wanted.contains(&kind));
-    let control_shift = has(&[KeyKind::Control])
+    let control_shift = kinds.clone().any(KeyKind::is_control)
         && has(&[KeyKind::Shift])
         && !has(&[KeyKind::Super, KeyKind::Alt, KeyKind::AltGr]);
     let other_key = control_shift
         && kinds
             .clone()
-            .any(|kind| !matches!(kind, KeyKind::Control | KeyKind::Shift | KeyKind::CapsLock));
+            .any(|kind| !kind.is_control() && !matches!(kind, KeyKind::Shift | KeyKind::CapsLock));
     PointerKeys {
         control_shift,
         other_key,
@@ -3258,7 +3268,36 @@ impl WindowEvidenceScope {
 
 #[cfg(target_os = "windows")]
 fn current_keyboard_state() -> Option<[bool; KEY_STATES]> {
-    Some(keyboard_state_from_keycodes(held_keys()))
+    Some(windows_keyboard_state(
+        &held_keys(),
+        crate::talk::right_ctrl_dictates(),
+        crate::talk::ctrl_win_dictates(),
+    ))
+}
+
+/// The Mac's Fn code, a modifier nothing reads as a gesture. Fn is the Mac's
+/// dictate key, so every sidecar shows a dictation the same way.
+#[cfg(not(target_os = "macos"))]
+const DICTATE_SLOT: usize = 63;
+
+/// The key-state map on Windows. Right Ctrl held to dictate is not Control, nor
+/// is the Ctrl of Ctrl+Win: saved as one, the hold would become a Flare moment
+/// in the recording.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_keyboard_state(
+    held: &[device_query::Keycode],
+    right_dictates: bool,
+    pair_dictates: bool,
+) -> [bool; KEY_STATES] {
+    use device_query::Keycode::*;
+    let pair = pair_dictates && held.iter().any(|key| [LMeta, RMeta].contains(key));
+    let dictates = |key: &device_query::Keycode| {
+        ((right_dictates || pair) && *key == RControl) || (pair && *key == LControl)
+    };
+    let mut keys = keyboard_state_from_keycodes(held.iter().copied().filter(|key| !dictates(key)));
+    keys[DICTATE_SLOT] |= held.iter().any(|key| dictates(key));
+    keys
 }
 
 /// The slot a `device_query` key takes in the key-state map the poll loop
@@ -3441,6 +3480,22 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    fn control_points_while_alt_and_win_are_held_to_show() {
+        use device_query::Keycode::*;
+        assert!(windows_flare_held(&[LControl], false, false));
+        assert!(!windows_flare_held(&[LAlt, LMeta], true, false), "no Control");
+        // Ctrl+Win is a shortcut, and dictates.
+        assert!(!windows_flare_held(&[LControl, LMeta], false, false));
+        assert!(!windows_flare_held(&[LControl, LMeta, LAlt], false, false));
+        assert!(windows_flare_held(&[LAlt, LMeta, LControl], true, false));
+        assert!(windows_flare_held(&[RAlt, RMeta, RControl], true, false));
+        // Hands-free: the pair is up, and Ctrl+Win+Left changes the desktop.
+        assert!(windows_flare_held(&[RControl], true, false));
+        assert!(!windows_flare_held(&[LControl, LMeta, Left], true, false));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn windows_modifiers_keep_the_macos_codes_flares_are_read_from() {
         use device_query::Keycode::*;
         for (key, code) in [
@@ -3457,6 +3512,51 @@ mod tests {
             assert_eq!(windows_key_slot(key), code, "{key:?}");
             assert_eq!(usize::from(sidecar_key_code(code as u16)), code);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn right_ctrl_draws_no_flare_while_it_dictates() {
+        use device_query::Keycode::*;
+        assert!(windows_flare_held(&[LControl], false, false) && windows_flare_held(&[RControl], false, false));
+        assert!(windows_flare_held(&[LControl], false, true));
+        assert!(!windows_flare_held(&[RControl], false, true));
+        assert!(!windows_flare_held(&[LControl, LMeta], false, false) && !windows_flare_held(&[RControl, RMeta], false, false));
+        assert!(!windows_flare_held(&[], false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn right_control_draws_no_flare_on_linux_while_it_dictates() {
+        use linux_input::KeyKind::*;
+        let held = |kinds: &[linux_input::KeyKind], dictates| linux_flare_held(kinds.iter().copied(), dictates);
+        assert!(held(&[Control], false) && held(&[RightControl], false) && held(&[Control], true));
+        assert!(!held(&[RightControl], true) && !held(&[RightControl, Super], false) && !held(&[], false));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn right_ctrl_is_not_saved_as_control_while_it_dictates() {
+        use device_query::Keycode::*;
+        let slots = |held: &[_], dictates| {
+            let keys = windows_keyboard_state(held, dictates, false);
+            (0..KEY_STATES).filter(|&slot| keys[slot]).collect::<Vec<_>>()
+        };
+        assert_eq!(slots(&[RControl], false), [59]);
+        assert_eq!(slots(&[RControl], true), [DICTATE_SLOT]);
+        assert_eq!(slots(&[LControl], true), [59]);
+        assert_eq!(slots(&[LControl, RControl], true), [59, DICTATE_SLOT]);
+        // Still a modifier, so it does not read as typing either.
+        assert_eq!(usize::from(sidecar_key_code(DICTATE_SLOT as u16)), DICTATE_SLOT);
+        // Ctrl+Win: only while both are held, so Ctrl alone still draws.
+        let pair = |held: &[_], dictates| {
+            let keys = windows_keyboard_state(held, false, dictates);
+            (0..KEY_STATES).filter(|&slot| keys[slot]).collect::<Vec<_>>()
+        };
+        assert_eq!(pair(&[LControl, LMeta], false), [55, 59]);
+        assert_eq!(pair(&[LControl, LMeta], true), [55, DICTATE_SLOT]);
+        assert_eq!(pair(&[RControl, RMeta], true), [55, DICTATE_SLOT]);
+        assert_eq!(pair(&[LControl], true), [59]);
     }
 
     #[cfg(not(target_os = "macos"))]

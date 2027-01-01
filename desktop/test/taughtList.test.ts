@@ -20,9 +20,11 @@ describe("what the person taught Do", () => {
 
   it("says how to teach it, where it stays and that it allows nothing", () => {
     const html = page([]);
-    for (const text of ["Remember, my mail means Gmail", "stays on this computer", "never lets a task skip a question"]) {
-      expect(html).toContain(text);
-    }
+    expect(html).toContain("Remember, my mail means Gmail");
+    // Behind the info icons ("Settings stay short").
+    expect(html).toContain('aria-label="More info"');
+    expect(desktop.settings.do.taught.more).toContain("stays on this computer");
+    expect(desktop.settings.do.taught.moreHint).toContain("never lets a task skip a question");
     expect(html).not.toContain("<ul");
   });
 });

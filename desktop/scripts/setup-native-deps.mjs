@@ -25,6 +25,8 @@
  * `FFMPEG_DIR` works there.
  *
  * On Windows and Linux, an `FFMPEG_DIR` you set yourself is used instead.
+ * With `RUST_TARGET_TRIPLE` naming a Windows target, a Mac or Linux computer
+ * gets the Windows FFmpeg, for a build that runs on Windows.
  */
 
 import { execFile } from "node:child_process";
@@ -257,6 +259,11 @@ export function missingLibclangMessage({ env, exists = existsSync }) {
 
 async function main() {
   if (process.platform === "win32") return setupWindowsFfmpeg();
+  // A Windows app built on a Mac or Linux (RUST_TARGET_TRIPLE=x86_64-pc-windows-gnu).
+  // GNU tar cannot read a zip; macOS's own tar is bsdtar.
+  if (process.env.RUST_TARGET_TRIPLE?.includes("windows")) {
+    return setupWindowsFfmpeg({ tar: process.platform === "darwin" ? "/usr/bin/tar" : "bsdtar" });
+  }
   if (process.platform === "linux") {
     if (process.env.FFMPEG_DIR) {
       log("using FFmpeg from FFMPEG_DIR");

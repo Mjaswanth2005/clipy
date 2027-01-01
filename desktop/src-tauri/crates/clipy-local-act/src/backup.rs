@@ -87,6 +87,7 @@ mod tests {
         PlannerConfig::CodexCli {
             path: None,
             model: Some(model.into()),
+            slower: false,
         }
     }
 

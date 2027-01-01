@@ -19,6 +19,7 @@ import {
   readLocalRecording,
   revealLocalRecordingFile,
   saveLocalRecordingVideo,
+  showLocalViewer,
   searchLocalLibrary,
   type LocalLibraryRowDto,
   type LocalRecordingDto,
@@ -780,6 +781,15 @@ function RecordingDetail({
             onClick={() => void actGuideRecording(row.id).catch((err) => setToast({ error: String(err) }))}
           >
             {t("actions.guideMe")}
+          </ActionButton>
+        )}
+        {done && row.videoPath && (
+          <ActionButton
+            icon="scissors"
+            title={t("actions.editHint")}
+            onClick={() => void showLocalViewer(row.id, true).catch((err) => setToast({ error: String(err) }))}
+          >
+            {t("actions.edit")}
           </ActionButton>
         )}
         <ActionButton icon="video" onClick={() => void save("video")} disabled={busy !== null || !canExportLocal("video", { stage: status, sealed: row.sealed, hasVideo: Boolean(row.videoPath) })}>

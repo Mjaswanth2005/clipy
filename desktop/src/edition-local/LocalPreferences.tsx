@@ -3,7 +3,7 @@ import { useLanguageChoice, type Locale } from "../lib/i18n";
 import { formatBytes } from "../vendor/i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
-import { Icon, InlineSelect, Notice, SectionTitle, SettingRow } from "../components/recorder/ui";
+import { HelpLine, Icon, InlineSelect, Notice, SectionTitle, SettingRow } from "../components/recorder/ui";
 import { MeetingSettings } from "../components/recorder/MeetingSettings";
 import { LOCAL_PROJECT_URL } from "../lib/edition";
 import { useDesktopT, type DesktopT } from "../lib/messages";
@@ -318,6 +318,7 @@ export function ModelProviderSection({
     <SettingRow
       title={t("local.preferences.model.title")}
       subtitle={t("local.preferences.model.subtitle")}
+      more={t("local.preferences.model.more")}
       trailing={
         <InlineSelect<ModelPreset>
           ariaLabel={t("local.preferences.model.title")}
@@ -655,7 +656,8 @@ function TranscriptionSection({
   return (
     <SettingRow
       title={t("local.preferences.transcription.title")}
-      subtitle={t(hasAppleSpeech ? "local.preferences.transcription.macKeySubtitle" : "local.preferences.transcription.windowsSubtitle", { device: deviceName })}
+      subtitle={t(hasAppleSpeech ? "local.preferences.transcription.macKeySubtitle" : "local.preferences.transcription.windowsSubtitle")}
+      more={hasAppleSpeech ? t("local.preferences.transcription.moreMac") : undefined}
       trailing={
         <InlineSelect<TranscriptionChoice>
           ariaLabel={t("local.preferences.transcription.title")}
@@ -761,7 +763,7 @@ export function LocalPreferences({ version, onWhatsNew }: { version: string | nu
       )}
       <div className="px-5 pt-3">
         <Notice tone="info">
-          {t(hasAppleSpeech ? "local.preferences.privacyNoticeMac" : "local.preferences.privacyNoticeWindows", { device: deviceName })}
+          <HelpLine text={t("local.preferences.privacyNotice", { device: deviceName })} more={t("local.preferences.morePrivacyNotice")} />
         </Notice>
       </div>
 

@@ -4,20 +4,26 @@
 //! safety gate's target and, marked as untrusted, in the planner's prompt.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Instant;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::command::quote;
 use crate::event::Bounds;
 use crate::folder::one_line;
+use crate::logins::{begun_in, places_of, Shown, Watched};
 use crate::picture::Pixels;
 use crate::safety::{self, Target};
+use crate::script::On;
 
 /// Rows and words of one look that reach the planner.
 const MAX_ROWS: usize = 400;
 const MAX_TEXTS: usize = 80;
 const MAX_NAME: usize = 160;
+/// Stands where a password was.
+pub(crate) const HIDDEN: &str = "\u{2022}\u{2022}\u{2022}";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Window {
@@ -40,6 +46,8 @@ pub(crate) struct Element {
     pub role: String,
     pub name: String,
     pub value: Option<String>,
+    /// The last line of a longer text, where a terminal has its prompt.
+    pub last_line: Option<String>,
     /// Words that also describe it: a tooltip, labels inside or beside it.
     pub alt: Vec<String>,
     pub frame: Option<Bounds>,
@@ -48,6 +56,8 @@ pub(crate) struct Element {
     pub focused: bool,
     /// The driver itself says that it holds a password.
     pub password: bool,
+    /// How many web pages it sits in: 2 is a page inside the page.
+    pub pages: u8,
     /// Roles and names of what it sits in, outermost first.
     path: String,
 }
@@ -165,6 +175,11 @@ fn is_dialog(role: &str) -> bool {
     matches!(role.as_str(), "alert" | "dialog" | "sheet" | "file chooser")
 }
 
+fn is_page(role: &str) -> bool {
+    let role = role.trim_start_matches("AX").to_lowercase();
+    role == "webarea" || role.starts_with("document web") || role.starts_with("document frame")
+}
+
 fn is_window(role: &str) -> bool {
     matches!(role, "application" | "frame" | "window" | "AXWindow")
 }
@@ -262,6 +277,19 @@ impl Look {
             parts.reverse();
             parts.join("/")
         };
+        let pages = |row: &Value| {
+            let mut pages = 0u8;
+            let mut at = row["parent_index"].as_u64();
+            // A tree that goes round in circles ends too.
+            for _ in 0..500 {
+                let Some(parent) = at.and_then(|i| by_index.get(&i)) else {
+                    break;
+                };
+                pages += u8::from(is_page(parent["role"].as_str().unwrap_or("")));
+                at = parent["parent_index"].as_u64();
+            }
+            pages
+        };
         let mut texts = Vec::new();
         let mut dialog_words = Vec::new();
         let mut has_dialog = over;
@@ -315,12 +343,20 @@ impl Look {
                     name: label.filter(|_| named).unwrap_or_default(),
                     // What a password field holds stays here and goes nowhere.
                     value: value.filter(|_| !password),
+                    last_line: row["value"]
+                        .as_str()
+                        .filter(|_| !password)
+                        .and_then(|v| v.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+                        // Half a line would pass for all of it.
+                        .filter(|l| l.len() <= 4000)
+                        .map(str::to_string),
                     alt,
                     frame: bounds(&row["frame"]),
                     enabled: row["enabled"].as_bool() != Some(false),
                     selected: row["selected"].as_bool() == Some(true),
                     focused: row["focused"].as_bool() == Some(true),
                     password,
+                    pages: pages(row),
                     path: path(row),
                     role,
                 }
@@ -363,6 +399,57 @@ impl Look {
         }
     }
 
+    /// Takes a password out that the window shows after all, as "show
+    /// password" does, and the picture with it. True: it did show one.
+    pub fn hide(&mut self, watched: &[Watched]) -> bool {
+        let mut found = false;
+        for Watched { secret, shown } in watched {
+            let forms = secret.forms();
+            let mut clean = |text: &mut String| {
+                let field = *shown == Shown::Field;
+                if field && !forms.iter().any(|f| text.trim() == f.trim()) {
+                    return;
+                }
+                for secret in &forms {
+                    let places = places_of(text, secret, *shown == Shown::Word);
+                    for (from, to) in places.into_iter().rev() {
+                        text.replace_range(from..to, HIDDEN);
+                        found = true;
+                    }
+                    if let Some(from) = begun_in(text, secret).filter(|_| !field) {
+                        text.replace_range(from.., HIDDEN);
+                        found = true;
+                    }
+                }
+            };
+            for e in &mut self.elements {
+                if takes_text(&e.role) {
+                    // A field without a name can be called what it holds.
+                    clean(&mut e.name);
+                    e.value.iter_mut().for_each(&mut clean);
+                    e.last_line.iter_mut().for_each(&mut clean);
+                }
+            }
+            if *shown == Shown::Field {
+                continue;
+            }
+            let own = self.elements.iter_mut().flat_map(|e| {
+                std::iter::once(&mut e.name)
+                    .chain(&mut e.value)
+                    .chain(&mut e.alt)
+            });
+            own.chain(&mut self.texts)
+                .chain(&mut self.dialog)
+                .chain(&mut self.url)
+                .chain(std::iter::once(&mut self.window.title))
+                .for_each(clean);
+        }
+        if found {
+            self.shot = None;
+        }
+        found
+    }
+
     /// The one control with this name that can be pressed. None when there
     /// are several, or when the list may not have all of them. "C++" is not
     /// "C#", and "1.5" is not "15": only case, spaces and the dots of
@@ -383,6 +470,50 @@ impl Look {
             .filter(|e| e.enabled && can_be_pressed(&e.role) && plain(&e.name) == want);
         let first = hits.next()?;
         hits.next().is_none().then_some(first.mark)
+    }
+
+    /// The same for a field that takes text, also by what else it is called
+    /// and without the star or colon of a label.
+    pub fn field(&self, name: &str) -> Option<u32> {
+        let plain = |s: &str| {
+            let s = safety::normalize(s);
+            s.trim_end_matches(['*', ':', ' ']).to_string()
+        };
+        let want = plain(name);
+        if want.is_empty() || self.cut {
+            return None;
+        }
+        let is = |e: &&Element| {
+            let names = std::iter::once(&e.name).chain(&e.alt);
+            e.enabled && takes_text(&e.role) && names.into_iter().any(|n| plain(n) == want)
+        };
+        let mut hits = self.elements.iter().filter(is);
+        let first = hits.next()?;
+        hits.next().is_none().then_some(first.mark)
+    }
+
+    /// Do these words stand in the window? Also when they are spread over
+    /// neighbouring texts, as a web page does with every link and bold word.
+    pub fn shows(&self, words: &str) -> bool {
+        let want = safety::normalize(words);
+        let all: Vec<String> = self.words().map(safety::normalize).collect();
+        !want.is_empty() && (all.iter().any(|w| w.contains(&want)) || all.join(" ").contains(&want))
+    }
+
+    /// The same, where a step says on what they stand.
+    pub fn shows_on(&self, words: &str, on: Option<On>) -> bool {
+        let want = safety::normalize(words);
+        let has = |text: &str| !want.is_empty() && safety::normalize(text).contains(&want);
+        let kind = match on {
+            None => return self.shows(words),
+            Some(On::Title) => return has(&self.window.title),
+            Some(On::Button) => "button",
+            Some(On::Link) => "link",
+        };
+        self.elements.iter().any(|e| {
+            let names = std::iter::once(&e.name).chain(&e.alt);
+            e.role.to_lowercase().contains(kind) && names.into_iter().any(|n| has(n))
+        })
     }
 
     pub fn find(&self, mark: u32) -> Option<&Element> {
@@ -473,6 +604,33 @@ impl Look {
                 })
         };
         (alike > 1).then(|| (alike, [describe(i.checked_sub(1)), describe(Some(i + 1))]))
+    }
+
+    /// What is typed at the prompt of a terminal, "" when nothing is. None:
+    /// that cannot be told, as in the middle of a quote ("dquote>") or behind
+    /// a prompt nobody knows: "> rm notes; # npm test" has its "#" in the
+    /// input.
+    pub fn at_prompt(e: &Element) -> Option<&str> {
+        // "", "ada@mac dir", "[root@host ~]", "mac:dir ada", "(venv) ada@mac:~".
+        static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+            let known = r"^(?:\([\w.-]+\)\s*)?(?:\[?[\w.-]+@[\w.-]+(?:[: ][\w./~+-]+)?\]?|[\w.-]+:[\w./~+-]+ [\w.-]+|~)?\s*$";
+            Regex::new(known).expect("a constant pattern")
+        });
+        static PLACE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[~/][\w./~+-]*\s*$").expect("a constant pattern"));
+        let line = e.last_line.as_deref()?;
+        let (at, sign) = line
+            .char_indices()
+            .find(|(_, c)| matches!(c, '$' | '%' | '#' | '\u{276f}' | '\u{279c}'))?;
+        let before = &line[..at];
+        // Only a theme's own arrow stands behind a bare path. Without a prompt
+        // "~/clean.sh # npm test" would look the same.
+        let known = BEFORE.is_match(before) || sign == '\u{276f}' && PLACE.is_match(before);
+        if !known {
+            return None;
+        }
+        let input = &line[at + sign.len_utf8()..];
+        (input.is_empty() || input.starts_with(' ')).then(|| input.trim_start_matches(' '))
     }
 
     /// Size of the picture the planner's coordinates are in.
@@ -567,7 +725,14 @@ impl Look {
     pub fn full_text(&self) -> String {
         let mut out: Vec<String> = self.listed().into_iter().map(|e| self.row(e)).collect();
         if self.truncated || self.elements.len() > MAX_ROWS {
-            out.push("(not the whole list: the window has more controls, scroll for them)".into());
+            // The driver vouches for no web page. That is no reason to look for
+            // more on one that is all there: DeepSeek took it at its word, and
+            // scrolled until the run ended.
+            out.push(if self.cut || self.elements.len() > MAX_ROWS {
+                "(not the whole list: the window has more controls, scroll for them)".into()
+            } else {
+                "(the app cannot say whether this is the whole list. Scroll only when something the task needs is missing here)".into()
+            });
         }
         let texts = self.texts.iter().take(MAX_TEXTS);
         out.extend(texts.map(|t| format!("text {}", quote(t))));
@@ -628,6 +793,15 @@ impl Look {
                 (Some(a), Some(b)) => a.pixels.changed(&b.pixels),
                 _ => false,
             }
+    }
+
+    /// Only a picture shows what is in this window: next to nothing in it has
+    /// a name, or most of its controls have none.
+    pub fn says_little(&self) -> bool {
+        let named = self.elements.iter();
+        let named = named.filter(|e| !e.name.trim().is_empty() || !e.alt.is_empty());
+        let named = named.count();
+        self.window.id != 0 && (named + self.texts.len() < 3 || named * 2 < self.elements.len())
     }
 
     /// Every word in the window, for checks against the screen.
@@ -724,6 +898,19 @@ pub(crate) mod tests {
         assert!(listed[&600].contains("Link 599") && listed.contains_key(&1));
         assert!(!listed.contains_key(&450));
         assert!(l.full_text().contains("not the whole list"));
+    }
+
+    #[test]
+    fn only_a_list_that_was_cut_sends_the_model_scrolling() {
+        let link = json!([row(0, "link", "Home")]);
+        let mut l = look(&mut Marks::default(), link, json!([]));
+        assert!(!l.full_text().contains("croll"));
+        // What the driver says of every web page.
+        l.truncated = true;
+        let unsure = l.full_text();
+        assert!(unsure.contains("Scroll only when") && !unsure.contains("not the whole list"));
+        l.cut = true;
+        assert!(l.full_text().contains("scroll for them"));
     }
 
     #[test]

@@ -20,13 +20,18 @@
 //! mouse on it. "Don't allow", Stop, silence and any doubt mean no.
 
 pub(crate) mod control_model;
+pub(crate) mod deepseek;
 pub(crate) mod guide;
+pub(crate) mod logins;
 mod on_device;
 pub(crate) mod overlay;
 pub(crate) mod pointing;
+pub(crate) mod results;
 pub(crate) mod saved;
+pub(crate) mod script;
 pub(crate) mod settings;
 pub(crate) mod teach;
+mod vault;
 pub(crate) mod watch;
 
 use std::collections::BTreeMap;
@@ -244,10 +249,13 @@ fn run_config(ready: &Ready, target: Option<PasteTarget>) -> ActConfig {
 
 fn base_config(stored: &Stored, planner: clipy_local_act::PlannerConfig, target: Option<PasteTarget>) -> ActConfig {
     let mut config = ActConfig::new(stored.effective_mode(), planner);
+    // A picture is most of what its quick model waits for.
+    config.words_first = matches!(config.planner, clipy_local_act::PlannerConfig::CodexCli { .. });
     config.picker = control_model::picker(stored.control_model, on_device::picker());
     config.record = !stored.skip_recording;
     config.may_come_forward = stored.drive_allowed;
     config.auto = true;
+    config.full_auto = !stored.ask_more;
     config.system_open = !made_up();
     config.taught = stored.taught.clone();
     // The made-up run brings its own window, with a name for the card.
@@ -298,7 +306,12 @@ struct Take {
     /// What each pointing word pointed at, and how many of them a run has.
     pointed: Vec<Option<Pointed>>,
     given: usize,
+    /// Questions that went to the model before the end of the words.
+    asked: u8,
 }
+
+/// Each costs the person's plan a question, and only the last can be of use.
+const ASK_AHEAD: u8 = 3;
 
 static TAKE: Mutex<Option<Take>> = parking_lot::const_mutex(None);
 static NEXT_TAKE: AtomicU64 = AtomicU64::new(1);
@@ -355,10 +368,12 @@ pub(crate) fn heard_so_far(app: &AppHandle, words: &str, settled: bool) {
         return;
     }
     // A saved task can be called "go back to work".
-    crate::do_mode::words_end(match clipy_local_act::ending(words) {
-        Ending::Whole if saved::may_be_named(app, words) => Ending::Unsure,
+    let named = saved::may_be_named(app, words);
+    let ending = match clipy_local_act::ending(words) {
+        Ending::Whole if named => Ending::Unsure,
         ending => ending,
-    });
+    };
+    crate::do_mode::words_end(ending);
     let mut guard = TAKE.lock();
     let Some(take) = guard.as_mut() else { return };
     if take.to_a_run {
@@ -381,10 +396,14 @@ pub(crate) fn heard_so_far(app: &AppHandle, words: &str, settled: bool) {
     if take.whole || !talks_with_a_run(app) || !may_start_now(app) {
         return open_ahead(app, words);
     }
-    match take.hear(words, settled) {
+    let next = take.hear(words, settled);
+    if matches!(next, Move::Wait | Move::OpenAhead) && ending != Ending::Open && !named {
+        ask_ahead(app, take, words);
+    }
+    match next {
         Move::Wait => {}
         // Said whole, these words may name a saved task.
-        Move::OpenAhead | Move::Start if saved::may_be_named(app, words) => {}
+        Move::OpenAhead | Move::Start if named => {}
         Move::OpenAhead => open_ahead(app, words),
         Move::Start => start_now(app, take),
         Move::HandOver => hand_over(take),
@@ -475,6 +494,20 @@ impl Take {
     fn lost_its_run(&mut self) {
         self.run = None;
         self.ran = true;
+    }
+}
+
+/// These may be all the words, so the model starts to think about them. What
+/// it answers is used only when they are.
+fn ask_ahead(app: &AppHandle, take: &mut Take, words: &str) {
+    let began = take.run.is_some() || take.starting || take.ran;
+    if began || take.asked >= ASK_AHEAD || take.pointed.iter().any(Option::is_some) {
+        return;
+    }
+    let Ok(ready) = check(app) else { return };
+    if let Some(prepared) = PREPARED.lock().as_ref() {
+        take.asked += 1;
+        prepared.ask_ahead(words.to_string(), before(&ready.destination.agreement()));
     }
 }
 
@@ -861,7 +894,7 @@ async fn begin_as(
         backup: ready.backup.map(|(_, to)| to),
         went_on: None,
     };
-    launch(app, title, config.mode, Some(sent_to), None, move || {
+    launch(app, title, config.mode, Some(sent_to), None, None, move || {
         Ok(match prepared {
             Some(prepared) => prepared.start(task, config),
             None => clipy_local_act::start(task, config),
@@ -896,7 +929,7 @@ async fn begin_guide(
         went_on: None,
     };
     before(&sent_to.first, sent_to.backup.as_ref())?;
-    launch(app, title, Mode::Guide, Some(sent_to), None, move || {
+    launch(app, title, Mode::Guide, Some(sent_to), None, None, move || {
         Ok(clipy_local_act::start(task, config))
     })
     .await
@@ -905,13 +938,14 @@ async fn begin_guide(
 type Started = (ActHandle, tokio::sync::mpsc::UnboundedReceiver<ActEvent>);
 
 /// Starts a run and shows it to its end. `engine` begins it, once the stop
-/// key is watched.
+/// key is watched. `script`: the test script that it is.
 async fn launch(
     app: &AppHandle,
     task: String,
     mode: Mode,
     sent_to: Option<SentTo>,
     repeating: Option<saved::Repeating>,
+    script: Option<script::Which>,
     engine: impl FnOnce() -> Result<Started, String>,
 ) -> Result<u64, String> {
     let Some(starting) = Starting::take() else {
@@ -961,8 +995,12 @@ async fn launch(
             note: None,
             at_limit: None,
             repeating,
+            which_script: script,
+            script: Vec::new(),
+            sending: results::Sending::default(),
             saving: saved::Saving::default(),
             at: None,
+            worth_a_look: false,
         };
         let mut check_watch = tokio::time::interval(Duration::from_secs(1));
         let mut ended = false;
@@ -1073,9 +1111,16 @@ struct Shown {
     at_limit: Option<Option<i64>>,
     /// The saved task it repeats.
     repeating: Option<saved::Repeating>,
+    /// The saved test script it is, to keep what is new in how it was done.
+    which_script: Option<script::Which>,
+    sending: results::Sending,
+    /// The steps of a test script that are over.
+    script: Vec<script::ScriptLine>,
     saving: saved::Saving,
     /// The step of a tutorial that it is at, and how many there are.
     at: Option<(u32, u32)>,
+    /// It pressed, typed or opened something.
+    worth_a_look: bool,
 }
 
 impl Shown {
@@ -1175,6 +1220,33 @@ impl Shown {
                 self.show(|ui| ui.line = line);
             }
             ActEvent::GuideStep { n, of } => self.at = Some((n, of)),
+            ActEvent::ScriptStep {
+                n,
+                of,
+                step,
+                outcome,
+                note,
+                ai,
+                ..
+            } => {
+                self.at = Some((n, of));
+                match outcome {
+                    None => {
+                        let line = self.in_script(step);
+                        self.show(|ui| {
+                            ui.phase = Phase::Working;
+                            ui.line = line;
+                        });
+                    }
+                    Some(outcome) => self.script.push(script::ScriptLine {
+                        n,
+                        step,
+                        outcome,
+                        note,
+                        ai,
+                    }),
+                }
+            }
             ActEvent::Overlay { shape } => overlay::mark(&self.app, |marks| match shape {
                 Shape::Clear => marks.shapes.clear(),
                 shape => marks.shapes.push(shape),
@@ -1203,7 +1275,13 @@ impl Shown {
                 });
             }
             ActEvent::Repeatable { draft, why } => {
-                self.saving = saved::done(draft, why);
+                self.saving = match (self.which_script.as_ref().and_then(|s| s.saved.as_ref()), &draft) {
+                    (Some(id), Some(draft)) => {
+                        saved::learn(&self.app, id, draft);
+                        saved::Saving::No
+                    }
+                    _ => saved::done(draft, why),
+                };
                 let _ = self.app.emit(EVENT_SETTINGS, ());
             }
             // Said at once. The video follows with `Finished`.
@@ -1244,6 +1322,7 @@ impl Shown {
         if action == "open" && status == StepStatus::Done {
             self.place = opened_place(&label);
         }
+        self.worth_a_look |= matches!(action, "press" | "click" | "type" | "open" | "drag");
         self.steps.insert(
             n,
             StepLine {
@@ -1264,6 +1343,11 @@ impl Shown {
             overlay::mark(&self.app, |marks| marks.target = bounds.filter(|_| on_screen));
         }
         let (at, of) = self.at.unzip();
+        // In a script the number of its step stays in front.
+        let (label, note) = match self.mode {
+            Mode::Guide => (label, note),
+            _ => (self.in_script(label), note.map(|note| self.in_script(note))),
+        };
         self.show(|ui| {
             ui.phase = Phase::Working;
             match status {
@@ -1278,6 +1362,17 @@ impl Shown {
                 }
             }
         });
+    }
+
+    /// "3 of 10: Press Log in" while a script runs.
+    fn in_script(&self, line: String) -> String {
+        match self.at {
+            Some((n, of)) => {
+                let (n, of) = (n.to_string(), of.to_string());
+                t_with("notifications.doScriptStep", &[("n", n.as_str()), ("of", of.as_str()), ("step", line.as_str())])
+            }
+            None => line,
+        }
     }
 
     fn limit(&mut self, until_ms: Option<i64>, backup: bool, asked: bool) {
@@ -1322,6 +1417,9 @@ impl Shown {
             again_at_ms: self.at_limit.flatten(),
             saving: self.saving,
             finish: self.repeating.is_some() && how == "lost",
+            script: self.script.clone(),
+            sending: self.sending,
+            worth_a_look: self.worth_a_look,
         }
     }
 
@@ -1355,6 +1453,17 @@ impl Shown {
             failed: false,
         };
         let recording = video.is_some();
+        if let (Some(script), Some(folder)) = (&self.which_script, &run_dir) {
+            self.sending = results::ended(&self.app, self.run, &script.mark, &self.task, folder, recording, how == "stopped");
+            if self.sending == results::Sending::Always {
+                let (app, run) = (self.app.clone(), self.run);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(message) = results::send(&app, run).await {
+                        notify(&app, &message);
+                    }
+                });
+            }
+        }
         if self.mode != Mode::Guide {
             let run = Before {
                 task: self.task.clone(),
@@ -1362,6 +1471,7 @@ impl Shown {
                     "done" => Some(Outcome::Done),
                     "question" => Some(Outcome::Question),
                     "limit" => Some(Outcome::Limit),
+                    "someFailed" => Some(Outcome::SomeFailed),
                     "stopped" => Some(Outcome::Stopped),
                     _ => None,
                 },
@@ -1389,7 +1499,10 @@ impl Shown {
         let (Some(video), Some(run_dir)) = (video, run_dir) else {
             return;
         };
-        let statement = self.sent_to.as_ref().map_or(saved::STATEMENT.into(), |to| {
+        // A saved script that went as before asked no AI, although it could.
+        let quiet = !self.script.is_empty() && self.script.iter().all(|step| !step.ai);
+        let sent_to = self.sent_to.as_ref().filter(|_| !quiet);
+        let statement = sent_to.map_or(saved::STATEMENT.into(), |to| {
             let taught = clipy_local_act::uses_what_was_taught(&self.task, &to.taught);
             let statement = settings::statement(&to.first, to.went_on.as_ref(), taught);
             if to.tutorial {
@@ -1401,7 +1514,7 @@ impl Shown {
         let import = crate::local::act_run::Run {
             video,
             title: self.task.clone(),
-            summary,
+            summary: script::summary(&self.script, summary),
             notes: notes(&run_dir, &self.steps),
             statement,
         };
@@ -1411,6 +1524,7 @@ impl Shown {
             if let Err(error) = &imported {
                 tracing::warn!("Do: the run was not added to the library: {error:#}");
             }
+            results::recorded(&app, id, imported.as_ref().ok().cloned());
             let mut ended = ENDED.lock();
             if ended.id == id {
                 ended.failed = imported.is_err();
@@ -1427,6 +1541,7 @@ fn ended_as(outcome: Outcome) -> (Phase, &'static str) {
         Outcome::Limit => (Phase::Stopped, "limit"),
         Outcome::Stopped => (Phase::Stopped, "stopped"),
         Outcome::Lost => (Phase::Paused, "lost"),
+        Outcome::SomeFailed => (Phase::Done, "someFailed"),
     }
 }
 
@@ -1479,6 +1594,7 @@ fn end_news(how: &str) -> Option<&'static str> {
         "stopped" => None,
         "done" => Some("notifications.doDone"),
         "question" => Some("notifications.doQuestion"),
+        "someFailed" => Some("notifications.doSomeFailed"),
         _ => Some("notifications.doNotFinished"),
     }
 }
@@ -1515,8 +1631,17 @@ pub struct ActSettingsDto {
     backup: Option<Brain>,
     pictures: bool,
     record: bool,
+    auto: bool,
+    /// Null in Clipy Local, which sends nothing.
+    send_results: Option<bool>,
     local_app: LocalApp,
     local_model: String,
+    /// None: the quick one.
+    claude_model: Option<String>,
+    codex_model: Option<String>,
+    codex_fast: bool,
+    /// Its key is kept. It is on when `brain` says so.
+    deepseek_key: bool,
     driver: DriverDto,
     /// Where a run's data would go, or why that cannot be said yet.
     destination: Option<Destination>,
@@ -1552,14 +1677,20 @@ fn dto(app: &AppHandle) -> ActSettingsDto {
         enabled: supported && stored.enabled,
         mode: stored.effective_mode(),
         drive_allowed: stored.drive_allowed,
-        brain: stored.brain,
+        brain: stored.decides(),
         backup: stored.backup,
         pictures: stored.pictures,
         record: !stored.skip_recording,
+        auto: !stored.ask_more,
+        send_results: crate::edition::CLOUD.then_some(stored.send_results),
         local_app: stored.local_app,
         agreed: agreed(&destination),
         backup_agreed: agreed(&backup_destination),
         local_model: stored.local_model,
+        claude_model: stored.claude_model,
+        codex_model: stored.codex_model,
+        codex_fast: !stored.codex_slower,
+        deepseek_key: stored.deepseek_key,
         driver: DriverDto {
             ready: made_up() || driver.ready,
             version: driver.version,
@@ -1592,13 +1723,22 @@ pub struct ActSettingsChange {
     backup: Option<Option<Brain>>,
     pictures: Option<bool>,
     record: Option<bool>,
+    auto: Option<bool>,
+    send_results: Option<bool>,
     local_app: Option<LocalApp>,
     local_model: Option<String>,
+    /// Null: the quick one.
+    #[serde(default, deserialize_with = "or_null")]
+    claude_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "or_null")]
+    codex_model: Option<Option<String>>,
+    codex_fast: Option<bool>,
+    deepseek: Option<bool>,
     control_model: Option<bool>,
 }
 
 /// Null is a choice here, not a field that was left out.
-fn or_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<Brain>>, D::Error> {
+fn or_null<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<T>>, D::Error> {
     serde::Deserialize::deserialize(from).map(Some)
 }
 
@@ -1615,26 +1755,47 @@ fn apply(stored: &mut Stored, change: ActSettingsChange) {
     if let Some(on) = change.enabled {
         stored.enabled = on;
     }
-    if let Some(brain) = change.brain {
+    // DeepSeek has a switch of its own, and ends with another choice.
+    let listed = |brain: &Brain| *brain != Brain::DeepSeek;
+    if let Some(brain) = change.brain.filter(listed) {
         stored.brain = brain;
+        stored.deepseek = false;
     }
     if let Some(backup) = change.backup {
-        stored.backup = backup;
+        stored.backup = backup.filter(listed);
     }
-    if stored.backup == Some(stored.brain) {
-        stored.backup = None;
-    }
+    deepseek::use_it(stored, change.deepseek.unwrap_or(stored.deepseek));
     if let Some(on) = change.pictures {
         stored.pictures = on;
     }
     if let Some(on) = change.record {
         stored.skip_recording = !on;
     }
+    if let Some(on) = change.auto {
+        stored.ask_more = !on;
+    }
+    if let Some(on) = change.send_results {
+        stored.send_results = on;
+    }
     if let Some(app) = change.local_app {
         stored.local_app = app;
     }
     if let Some(model) = change.local_model {
         stored.local_model = model.trim().to_string();
+    }
+    // What cannot be a model's name changes nothing.
+    for (kept, change) in [
+        (&mut stored.claude_model, change.claude_model),
+        (&mut stored.codex_model, change.codex_model),
+    ] {
+        match change {
+            Some(None) => *kept = None,
+            Some(Some(name)) => *kept = settings::model_name(&name).or(kept.take()),
+            None => {}
+        }
+    }
+    if let Some(on) = change.codex_fast {
+        stored.codex_slower = !on;
     }
     if let Some(on) = change.control_model {
         stored.control_model = on;
@@ -1821,7 +1982,7 @@ pub async fn act_stop(app: AppHandle) {
 #[tauri::command]
 pub async fn act_dismiss(app: AppHandle) {
     if !running() {
-        overlay::set(&app, None);
+        overlay::dismiss(&app);
     }
 }
 
@@ -1839,7 +2000,7 @@ pub async fn act_open_run(app: AppHandle, guide: bool) -> Result<(), String> {
                 crate::local::viewer::show(&app, &id)
             }
             .map_err(|e| format!("{e:#}"))?;
-            overlay::set(&app, None);
+            overlay::dismiss(&app);
             return Ok(());
         }
         if ended.failed || ended.id == 0 {
@@ -1941,8 +2102,9 @@ pub async fn act_run_typed(app: AppHandle, task: String) -> Result<(), String> {
     if task.trim().is_empty() {
         return Ok(());
     }
-    // The box offers a guide for these. They are never a task that acts.
-    if guide::is_tutorial(&app, &task) {
+    // The box offers a guide for these. They are never a task that acts. A
+    // script can have such a link in one of its steps.
+    if clipy_local_act::script(&task).is_none() && guide::is_tutorial(&app, &task) {
         return Err("a tutorial is guided through".into());
     }
     // Neither a lesson nor a saved task needs a model.
@@ -1951,6 +2113,7 @@ pub async fn act_run_typed(app: AppHandle, task: String) -> Result<(), String> {
     if !lesson && saved.is_none() {
         check(&app)?;
     }
+    let script = clipy_local_act::script(&task).filter(|_| !lesson && saved.is_none());
     // Before the box loses the keyboard, which lets go of it.
     let prepared = PREPARED.lock().take();
     let target = BOX_TARGET.lock().take();
@@ -1964,9 +2127,10 @@ pub async fn act_run_typed(app: AppHandle, task: String) -> Result<(), String> {
     if lesson && teach::heard(&app, &task) {
         return Ok(());
     }
-    let started = match saved {
-        Some(saved) => saved::run(&app, saved, None, target).await,
-        None => begin(&app, task, Vec::new(), None, target, prepared, false).await.map(drop),
+    let started = match (saved, script) {
+        (Some(saved), _) => saved::run(&app, saved, None, target).await,
+        (None, Some(script)) => script::begin(&app, script, None, None, target).await,
+        (None, None) => begin(&app, task, Vec::new(), None, target, prepared, false).await.map(drop),
     };
     if let Err(message) = &started {
         overlay::set(&app, None);
@@ -2120,6 +2284,16 @@ mod tests {
         assert!(stored.skip_recording);
     }
 
+    /// Auto is how it is unless they turned it off, also in settings from
+    /// before there was a choice.
+    #[test]
+    fn auto_is_the_default() {
+        let mut stored: Stored = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(!stored.ask_more);
+        apply(&mut stored, serde_json::from_str(r#"{"auto":false}"#).unwrap());
+        assert!(stored.ask_more);
+    }
+
     #[test]
     fn the_backup_is_another_one_or_none() {
         let mut stored = Stored::default();
@@ -2133,6 +2307,23 @@ mod tests {
         assert_eq!(change(r#"{"backup":"claude"}"#), None);
         change(r#"{"backup":"codex"}"#);
         assert_eq!(change(r#"{"brain":"codex"}"#), None);
+        assert!(stored.agreed.is_empty(), "a choice is not an agreement");
+    }
+
+    #[test]
+    fn deepseek_ends_with_another_choice() {
+        let mut stored = Stored { deepseek_key: true, ..Stored::default() };
+        let mut change = |json: &str| {
+            apply(&mut stored, serde_json::from_str(json).unwrap());
+            (stored.decides(), stored.brain, stored.backup)
+        };
+        assert_eq!(change(r#"{"deepseek":true}"#), (Brain::DeepSeek, Brain::Claude, None));
+        assert_eq!(change(r#"{"backup":"claude"}"#), (Brain::DeepSeek, Brain::Claude, Some(Brain::Claude)));
+        assert_eq!(change(r#"{"backup":"deepSeek"}"#).2, None);
+        assert_eq!(change(r#"{"brain":"deepSeek"}"#).1, Brain::Claude, "never stored as the choice");
+        assert_eq!(change(r#"{"brain":"codex"}"#), (Brain::Codex, Brain::Codex, None));
+        assert_eq!(change(r#"{"deepseek":true}"#).0, Brain::DeepSeek);
+        assert_eq!(change(r#"{"deepseek":false}"#).0, Brain::Codex);
         assert!(stored.agreed.is_empty(), "a choice is not an agreement");
     }
 

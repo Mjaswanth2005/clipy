@@ -5,13 +5,14 @@ description: Read, search and organize Clipy screen recordings through the Clipy
 
 # Work with Clipy recordings
 
-Clipy is a screen recorder. A recording holds what the person said (the
+Clipy is an AI screen recorder. A recording holds what the person said (the
 transcript), a summary, and key moments: the points where they clicked,
 highlighted or paused, each with a screenshot. The Clipy connector in this
 plugin reads them.
 
 If there are no Clipy tools in this conversation, tell the user to connect
-Clipy under **Connectors** on this plugin's page, and stop.
+Clipy and stop. In Claude that is under **Connectors** on this plugin's page; in
+any other app, it is where that app signs in to MCP servers.
 
 ## Find the recording
 

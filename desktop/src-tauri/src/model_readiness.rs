@@ -6,7 +6,9 @@
 //! (signed in, nothing picked). The model takes over only once
 //! it is downloaded, has loaded and transcribed a warm-up clip, and was fast
 //! enough on this computer. Until then, and when it is too slow, Clipy cloud
-//! stays and the model is its fallback.
+//! stays and the model is its fallback. On a new install Clipy cloud stays
+//! whatever the model does (`local::settings::cloud_stays`), so none of this
+//! runs there.
 //!
 //! The check ([`probe_audio`]): load the model and transcribe a short clip
 //! once (the warm-up, which includes the load), then time a second pass
@@ -98,15 +100,15 @@ pub fn readiness(model: Option<&str>, check: Option<&Check<'_>>, version: &str) 
 
 /// Whether a check should run now: only for a model that has not passed
 /// one on this version, and only where its answer matters (the unset
-/// "Transcribe with" choice decides, and the computer is not one that stays
-/// on Clipy cloud anyway).
+/// "Transcribe with" choice decides, and the app is not one that stays on Clipy
+/// cloud anyway).
 pub fn needs_check(readiness: Readiness, default_decides: bool, stays_on_cloud: bool) -> bool {
     readiness == Readiness::Unchecked && default_decides && !stays_on_cloud
 }
 
 /// Whether the model on the computer takes over from Clipy cloud: it
-/// passed the check, and the computer is not one that stays on the cloud
-/// regardless (a low-end PC).
+/// passed the check, and the app is not one that stays on the cloud
+/// regardless (a new install, a low-end PC).
 pub fn model_takes_over(readiness: Readiness, stays_on_cloud: bool) -> bool {
     readiness == Readiness::Ready && !stays_on_cloud
 }

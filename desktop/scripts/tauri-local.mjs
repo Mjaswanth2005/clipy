@@ -23,8 +23,8 @@
  * On Linux, Tauri merges `src-tauri/tauri.linux.conf.json` by itself (the deb,
  * AppImage and rpm bundles, the binary name, the `.arec` MIME type). The
  * verified static sherpa-onnx archive is staged here, for the same reason,
- * and a build adds the tray library to the AppImage (see
- * appImageTrayLibraryConfig).
+ * and a build adds the tray and JACK libraries to the AppImage (see
+ * appImageTrayLibraryConfig and appImageJackLibraryConfig).
  */
 
 import { spawnSync } from "node:child_process";
@@ -172,7 +172,7 @@ if (platform === "linux") {
     console.error(`[tauri-local] ${error.message}`);
     exit(1);
   }
-  if (command === "build") configs.push(...appImageTrayLibraryConfig());
+  if (command === "build") configs.push(...appImageTrayLibraryConfig(), ...appImageJackLibraryConfig());
 }
 
 /**
@@ -191,6 +191,22 @@ function appImageTrayLibraryConfig() {
     return [];
   }
   const files = { "/usr/lib/libayatana-appindicator3.so.1": library };
+  return ["--config", JSON.stringify({ bundle: { linux: { appimage: { files } } } })];
+}
+
+/**
+ * FFmpeg's device library links libjack, which linuxdeploy leaves out of every
+ * AppImage. The Linux configs name it by Ubuntu's folder, and Tauri stops at a
+ * file that isn't there, so say where this machine has it (Fedora: /usr/lib64
+ * or a folder of PipeWire's), or remove it where FFmpeg does without.
+ */
+function appImageJackLibraryConfig() {
+  // A user's PATH has no sbin on Debian.
+  const PATH = `${env.PATH ?? ""}:/usr/sbin:/sbin`;
+  const cache = spawnSync("ldconfig", ["-p"], { encoding: "utf8", env: { ...env, PATH } });
+  const library = cache.stdout?.match(/^\s*libjack\.so\.0 \(libc6,x86-64[^)]*\) => (.+)$/m)?.[1] ?? null;
+  if (!library) console.warn("[tauri-local] libjack not found; the AppImage will not carry it");
+  const files = { "/usr/lib/libjack.so.0": library };
   return ["--config", JSON.stringify({ bundle: { linux: { appimage: { files } } } })];
 }
 

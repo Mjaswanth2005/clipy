@@ -21,8 +21,7 @@ import {
   type ReportFactsDto,
   type ReportItem,
 } from "../../lib/problemReport";
-import { deviceName } from "../../lib/platform";
-import { Notice, SectionTitle, SettingRow, Switch } from "./ui";
+import { HelpLine, Notice, SectionTitle, SettingRow, Switch } from "./ui";
 
 /** What Rust answers when a report did not go; anything else is "failed". */
 const SEND_ERRORS = ["sign_in", "busy", "offline", "unconfirmed", "failed"] as const;
@@ -169,7 +168,7 @@ export function ReportTab() {
   return (
     <>
       <div className="px-5 pt-4">
-        <p className="text-[13px] leading-snug text-ink-secondary">{LOCAL_EDITION ? t("introLocal") : t("intro", { device: deviceName })}</p>
+        <HelpLine text={t(LOCAL_EDITION ? "introLocal" : "intro")} />
         <label htmlFor={`${id}-message`} className="mb-1.5 mt-4 block text-[15px] font-semibold text-ink-text">
           {t("message.label")}
         </label>
@@ -202,8 +201,8 @@ export function ReportTab() {
         )}
       </div>
 
-      <SectionTitle>{t(LOCAL_EDITION ? "items.titleLocal" : "items.title")}</SectionTitle>
-      <p className="px-5 text-[13px] leading-snug text-ink-secondary">{t("items.intro")}</p>
+      <SectionTitle more={t("items.moreIntro")}>{t(LOCAL_EDITION ? "items.titleLocal" : "items.title")}</SectionTitle>
+      <HelpLine className="px-5 text-ink-secondary" text={t("items.intro")} />
       {user && (
         <SettingRow
           title={t("items.account")}
@@ -216,6 +215,7 @@ export function ReportTab() {
       <SettingRow
         title={t("log.title")}
         subtitle={t("log.subtitle")}
+        more={t("log.more")}
         trailing={
           <Switch
             checked={on.log && Boolean(facts?.log)}
@@ -252,7 +252,7 @@ export function ReportTab() {
                 {t("openIssue")}
               </button>
             </div>
-            <p className="mt-2 text-[12px] leading-snug text-ink-secondary">{t("publicNote")}</p>
+            <HelpLine className="mt-2 text-ink-secondary" text={t("publicNote")} more={t("morePublicNote")} />
           </>
         ) : (
           <div className="mt-5 flex flex-wrap items-center gap-3">

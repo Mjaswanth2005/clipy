@@ -134,6 +134,7 @@ fn tool_call(dir: &Path, tool: &str, args: &Value, snapshot: &mut u32) -> Option
                     data["elements"] = json!(rows[..keep as usize]);
                 } else {
                     data["elements"] = json!(rows);
+                    data["elements_complete"] = content["complete"].clone();
                 }
                 data["observations"] = content["observations"].clone();
             }
@@ -375,7 +376,8 @@ pub fn endpoint(mut answer: impl FnMut(&Value) -> Vec<(u64, String)> + Send + 's
             );
             for (pause, text) in reply {
                 std::thread::sleep(Duration::from_millis(pause));
-                let event = json!({"choices": [{"delta": {"content": text}}]});
+                let event = json!({"id": "gen-1", "provider": "Fireworks",
+                    "choices": [{"delta": {"content": text}}]});
                 let _ = stream.write_all(format!("data: {event}\n\n").as_bytes());
             }
             let _ = stream.write_all(

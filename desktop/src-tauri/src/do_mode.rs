@@ -49,6 +49,8 @@ static PAUSE: AtomicUsize = AtomicUsize::new(END_PAUSE);
 static LAST_WORD: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
 /// This take follows a task that got done, so nothing was asked.
 static AFTER_DONE: AtomicBool = AtomicBool::new(false);
+/// The person turned to something else: the take that listens ends unused.
+static LEAVE: AtomicBool = AtomicBool::new(false);
 
 const NOTHING: u8 = 0;
 const TALKING: u8 = 1;
@@ -72,6 +74,12 @@ pub(crate) fn off() {
     if ON.swap(false, Ordering::SeqCst) {
         tracing::info!("Do mode off");
     }
+}
+
+/// Ends Do mode from a button. The take that listens now is thrown away by the
+/// key loop.
+pub(crate) fn leave() {
+    LEAVE.store(on(), Ordering::SeqCst);
 }
 
 /// The key is held during a task, to say something to it. A held key ends its
@@ -130,6 +138,7 @@ pub(crate) fn may_listen() -> bool {
 pub(crate) fn take_begins(for_a_task: bool) -> bool {
     FOR_A_TASK.store(for_a_task, Ordering::SeqCst);
     HEARD.store(NOTHING, Ordering::SeqCst);
+    LEAVE.store(false, Ordering::SeqCst);
     PAUSE.store(END_PAUSE, Ordering::SeqCst);
     *LAST_WORD.lock() = None;
     DROPPED.store(false, Ordering::SeqCst);
@@ -176,6 +185,9 @@ pub(crate) enum Step {
 
 /// What a hands-free take for a task does next, `elapsed` after it began.
 pub(crate) fn step(elapsed: Duration) -> Option<Step> {
+    if LEAVE.swap(false, Ordering::SeqCst) {
+        return Some(Step::Quiet);
+    }
     next(HEARD.load(Ordering::SeqCst), elapsed)
 }
 
@@ -377,5 +389,12 @@ mod tests {
             task_over(stopped);
             assert!(!on());
         }
+        // "Save to repeat" on the card, while it listens for the next task.
+        turn_on();
+        take_begins(true);
+        leave();
+        assert_eq!(step(Duration::ZERO), Some(Step::Quiet));
+        assert_eq!(step(Duration::ZERO), None);
+        off();
     }
 }

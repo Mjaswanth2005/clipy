@@ -1,0 +1,31 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "clipy",
+  "version": "1.0.1",
+  "description": "Clipy is an AI screen recorder. This plugin lets your agent watch your recordings: what was said, what was shown, and the key moments. Paste a Clipy link and ask, or connect your account to search every recording.",
+  "author": {
+    "name": "Clipy",
+    "url": "https://clipy.online"
+  },
+  "homepage": "https://clipy.online/mcp",
+  "repository": "https://github.com/clipy-recorder/clipy",
+  "license": "Apache-2.0",
+  "keywords": [
+    "ai-screen-recorder",
+    "screen-recording",
+    "video",
+    "transcript",
+    "bug-report",
+    "how-to-guide",
+    "mcp"
+  ],
+  "extensions": {
+    "com.nousresearch.hermes": {
+      "servers": {
+        "clipy": {
+          "trust": "untrusted"
+        }
+      }
+    }
+  }
+}

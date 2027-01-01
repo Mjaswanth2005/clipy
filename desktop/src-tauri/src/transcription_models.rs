@@ -266,7 +266,9 @@ pub(crate) fn download_in_progress() -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) use imp::{chosen_model, prewarm, set_idle_unload, transcribe, unload_idle, ChosenModel};
+pub(crate) use imp::{
+    chosen_model, prewarm, set_idle_unload, transcribe, unload_idle, word_model, words, ChosenModel,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use imp::{more_languages, release_for_exit, use_more_languages};
 
@@ -351,6 +353,9 @@ mod no_ane {
         pub(crate) fn label(self) -> &'static str {
             match self {}
         }
+        pub(crate) fn language(self) -> Option<&'static str> {
+            match self {}
+        }
         pub(crate) fn size_bytes(self) -> u64 {
             match self {}
         }
@@ -383,6 +388,14 @@ mod no_ane {
         _: &AtomicBool,
         _: &[T],
     ) -> Result<Transcript, String> {
+        match model {}
+    }
+    pub(crate) fn words<T>(
+        model: AneModel,
+        _: &[f32],
+        _: &AtomicBool,
+        _: &[T],
+    ) -> Result<Vec<(String, u64, u64)>, String> {
         match model {}
     }
     pub(crate) fn prewarm<T>(model: AneModel, _: &[T]) {
@@ -472,6 +485,14 @@ mod imp {
             match self {
                 ChosenModel::Sherpa(model) => model.engine_available(),
                 ChosenModel::Ane(model) => ane::supports(model),
+            }
+        }
+
+        /// Whether the model turns every other language into English words.
+        pub(crate) fn english_only(self) -> bool {
+            match self {
+                ChosenModel::Sherpa(model) => model.times_words(),
+                ChosenModel::Ane(model) => model.language() == Some("en"),
             }
         }
 
@@ -697,6 +718,43 @@ mod imp {
         stored_engine(app).filter(|model| model.installed())
     }
 
+    /// The downloaded model that can say when each word was said, for the
+    /// video editor (`local::edit`): the one in use when it can, else any
+    /// other on this computer. `language` is the recording's, when known: an
+    /// English model would only make up words for another language.
+    pub(crate) fn word_model<R: Runtime>(app: &AppHandle<R>, language: Option<&str>) -> Option<ChosenModel> {
+        let english = language.is_none_or(|l| l.to_ascii_lowercase().starts_with("en"));
+        let fits = |model: &ChosenModel| {
+            model.runnable()
+                && (english || !model.english_only())
+                && !matches!(model, ChosenModel::Sherpa(model) if !model.times_words())
+        };
+        let any = || {
+            // The models this computer lists, best first.
+            listed(None).iter().filter_map(|id| ChosenModel::parse(id)).filter(|model| model.installed()).find(fits)
+        };
+        chosen_model(app).filter(fits).or_else(any)
+    }
+
+    /// Every word `model` hears in 16 kHz mono samples, "um" included, as
+    /// `(text, start_ms, end_ms)`. Blocking.
+    pub(crate) fn words(
+        model: ChosenModel,
+        pcm: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(String, u64, u64)>, String> {
+        match model {
+            ChosenModel::Sherpa(model) => {
+                let words = with_cancel(cancel, |token| {
+                    stt::words_local(pcm, model, None, &mut |_| {}, token)
+                })?;
+                let ms = |seconds: f64| (seconds * 1000.0).round().max(0.0) as u64;
+                Ok(words.into_iter().map(|w| (w.text, ms(w.start), ms(w.end))).collect())
+            }
+            ChosenModel::Ane(model) => ane::words(model, pcm, cancel, &ane_boost_terms()),
+        }
+    }
+
     /// Whether the model in use is one the user picked, rather than one the
     /// automatic download selected by itself.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -911,9 +969,19 @@ mod imp {
         words: &[String],
     ) -> Result<stt::Transcript, String> {
         let words = if model.takes_words() { words } else { &[] };
+        with_cancel(cancel, |token| {
+            stt::transcribe_local_with_words(pcm, model, None, words, &mut |_| {}, token)
+        })
+    }
+
+    /// Runs `work` with a token that follows `cancel`: processing cancels
+    /// through a flag, and the engine polls its own token.
+    fn with_cancel<T: Send>(
+        cancel: &AtomicBool,
+        work: impl FnOnce(&CancelToken) -> stt::Result<T>,
+    ) -> Result<T, String> {
         let token = CancelToken::new();
         let done = AtomicBool::new(false);
-        // Processing cancels through `cancel`; the engine polls its own token.
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::SeqCst) {
@@ -924,8 +992,7 @@ mod imp {
                     std::thread::sleep(Duration::from_millis(200));
                 }
             });
-            let result =
-                stt::transcribe_local_with_words(pcm, model, None, words, &mut |_| {}, &token);
+            let result = work(&token);
             done.store(true, Ordering::SeqCst);
             result
         });
@@ -1195,14 +1262,18 @@ mod imp {
                 // engine when it refreshes. A retry that only adds the
                 // helper finds the model selected already and changes
                 // nothing (no second "now uses" notice).
+                // Where Clipy cloud stays, a download only adds its
+                // fallback, whoever asked for it: "Transcribe with" is
+                // what moves Dictate and Show. Read before the selection.
+                let fallback = cloud_keeps(&app);
                 let selected =
                     stored_engine(&app) != Some(model) && select_if_new(&app, model, &start);
                 if selected && auto_supported() {
                     update_record(&app, |record| {
                         // Who selected it: the automatic flow, or a download
                         // the user asked for.
-                        record.auto_selected = job.auto;
-                        if job.auto {
+                        record.auto_selected = job.auto || fallback;
+                        if job.auto && !fallback {
                             // The one-time "now uses" notice.
                             record.notice = Some(model.as_str().into());
                         }
@@ -1486,6 +1557,13 @@ mod imp {
 
     fn model_transcribes<R: Runtime>(_app: &AppHandle<R>) -> bool {
         true
+    }
+
+    /// Whether Clipy cloud transcribes Dictate and Show and keeps doing so
+    /// with a model on the computer.
+
+    fn cloud_keeps<R: Runtime>(_app: &AppHandle<R>) -> bool {
+        false
     }
 
     pub(super) fn start_auto(_app: &AppHandle) {

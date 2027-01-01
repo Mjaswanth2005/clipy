@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { cameraFrameColors, type CameraEffects } from "../lib/cameraEffects";
+import { cameraFrameColor, type CameraEffects } from "../lib/cameraEffects";
 
 /** Draw after the cover crop so a circle/pill cannot crop its own decoration. */
-export default function CameraFrameOverlay({ frame, shape }: { frame: CameraEffects["frame"]; shape: string }) {
+export default function CameraFrameOverlay({ frame, frameRgb, shape }: Pick<CameraEffects, "frame" | "frameRgb"> & { shape: string }) {
   const ref = useRef<SVGSVGElement | null>(null);
   const id = useId().replace(/:/g, "");
   const [size, setSize] = useState({ width: 200, height: 200 });
@@ -17,7 +17,7 @@ export default function CameraFrameOverlay({ frame, shape }: { frame: CameraEffe
   if (frame === "none") return null;
   const decorative = ["geometric", "confetti", "botanical"].includes(frame);
   const width = decorative ? Math.max(8, Math.min(size.width, size.height) / 18) : 4;
-  const stroke = decorative ? `url(#${id})` : cameraFrameColors[frame];
+  const stroke = decorative ? `url(#${id})` : cameraFrameColor({ frame, frameRgb });
   return <svg ref={ref} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 h-full w-full" viewBox={`0 0 ${size.width} ${size.height}`}>
     <defs><pattern id={id} patternUnits="userSpaceOnUse" width="20" height="20">
       <rect width="20" height="20" fill={frame === "botanical" ? "#d6e7cf" : frame === "confetti" ? "#f8f3e8" : "#5783e1"}/>

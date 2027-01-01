@@ -18,6 +18,7 @@ use scap_screencapturekit::{
     has_permission, is_system_audio_supported, request_permission, StreamCfgBuilder,
 };
 
+use super::pump_input::SYSTEM_AUDIO_CHANNEL_CAPACITY;
 use super::sck_stream::{SckStream, StreamSample};
 use super::stream_health::ScreenStreamStats;
 
@@ -990,10 +991,11 @@ impl ScreenCapturer {
 
         // Bounded depth matches SCK's internal queue — anything deeper is
         // wasted memory, anything shallower risks the SCK dispatch queue
-        // stalling when the writer is under load.
+        // stalling when the writer is under load. Sound gets more room: it
+        // is small, and unlike a frame it is missed.
         let (video_tx, video_rx) = mpsc::channel::<VideoSample>(8);
         let (sys_audio_tx, sys_audio_rx) = if capture_audio {
-            let (tx, rx) = mpsc::channel::<SampleBuf>(8);
+            let (tx, rx) = mpsc::channel::<SampleBuf>(SYSTEM_AUDIO_CHANNEL_CAPACITY);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -1032,6 +1034,7 @@ impl ScreenCapturer {
                 // try_send: drop rather than stall the SCK dispatch queue
                 // if the writer is temporarily behind.
                 if video_tx_cb.try_send(VideoSample::Screen(sbuf)).is_err() {
+                    stats_cb.note_dropped_frame();
                     tracing::trace!("dropped video frame — downstream lagging");
                 }
             }

@@ -558,6 +558,57 @@ pub(crate) fn transcribe(
     cancel: &AtomicBool,
     terms: &[BoostTerm],
 ) -> Result<Transcript, String> {
+    let reply = hear(model, pcm, cancel, terms)?;
+    let words: Vec<(String, u64, u64)> = reply
+        .words
+        .into_iter()
+        .map(|word| (word.t, word.s, word.e))
+        .collect();
+    let segments = if words.is_empty() {
+        // No token timings: one segment over the whole take.
+        let text = reply.text.trim();
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Segment {
+                start_ms: 0,
+                end_ms: reply.duration_ms,
+                text: text.to_string(),
+            }]
+        }
+    } else {
+        group_words(&words)
+    };
+    Ok(Transcript {
+        segments,
+        engine: format!("local:{}", model.as_str()),
+        language: model
+            .language()
+            .map(str::to_string)
+            .or_else(|| reply.language.as_deref().and_then(primary_language)),
+        gaps: Vec::new(),
+    })
+}
+
+/// Every word the model hears, `(text, start_ms, end_ms)`, for the video
+/// editor (`local::edit`).
+pub(crate) fn words(
+    model: AneModel,
+    pcm: &[f32],
+    cancel: &AtomicBool,
+    terms: &[BoostTerm],
+) -> Result<Vec<(String, u64, u64)>, String> {
+    let reply = hear(model, pcm, cancel, terms)?;
+    Ok(reply.words.into_iter().map(|word| (word.t, word.s, word.e)).collect())
+}
+
+/// One pass of the model over the samples, as the library answers it.
+fn hear(
+    model: AneModel,
+    pcm: &[f32],
+    cancel: &AtomicBool,
+    terms: &[BoostTerm],
+) -> Result<Reply, String> {
     let library = library().ok_or_else(unavailable)?;
     let terms = if model.boosts_dictionary() {
         terms_json(terms)
@@ -602,35 +653,7 @@ pub(crate) fn transcribe(
             "Parakeet vocabulary boosting applied the dictionary"
         );
     }
-    let words: Vec<(String, u64, u64)> = reply
-        .words
-        .into_iter()
-        .map(|word| (word.t, word.s, word.e))
-        .collect();
-    let segments = if words.is_empty() {
-        // No token timings: one segment over the whole take.
-        let text = reply.text.trim();
-        if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start_ms: 0,
-                end_ms: reply.duration_ms,
-                text: text.to_string(),
-            }]
-        }
-    } else {
-        group_words(&words)
-    };
-    Ok(Transcript {
-        segments,
-        engine: format!("local:{}", model.as_str()),
-        language: model
-            .language()
-            .map(str::to_string)
-            .or_else(|| reply.language.as_deref().and_then(primary_language)),
-        gaps: Vec::new(),
-    })
+    Ok(reply)
 }
 
 /// The primary language subtag of a tag the model reports ("hi-IN" is

@@ -75,10 +75,13 @@ pub enum ProviderConfig {
     /// signed in to Clipy: `token` is their Clipy token, `base_url` Clipy's
     /// API base. Clipy picks the model. `keyterms` are the user's
     /// dictionary words, which Deepgram listens for (at most 50 are sent).
+    /// `ogg` is the audio being transcribed as an Ogg Opus file, which is
+    /// sent instead of the WAV: without it the WAV made from the samples is.
     Clipy {
         token: String,
         base_url: String,
         keyterms: Vec<String>,
+        ogg: Option<std::sync::Arc<Vec<u8>>>,
     },
 }
 
@@ -134,7 +137,8 @@ impl std::fmt::Debug for ProviderConfig {
 /// not reached, timed out, cut its answer off, or answered 408, 429 or 5xx.
 /// A refusal (sign-in, key, size, quota) is returned at once. `on_retry` is
 /// told the attempt about to start (2 for the first retry) and the error
-/// that caused it. A cancel ends a wait.
+/// that caused it. A cancel ends a wait. No attempt starts more than
+/// [`RETRY_WITHIN`] after the first.
 pub fn transcribe_with_provider_retrying(
     pcm: &[f32],
     config: &ProviderConfig,
@@ -147,17 +151,33 @@ pub fn transcribe_with_provider_retrying(
     })
 }
 
+/// Tries that fail quickly all fit. One that failed because no answer came
+/// for minutes is sent once more at most: someone is waiting, and what comes
+/// after the last failure (another engine, Retry) is better than a fourth.
+const RETRY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
+
 fn retrying<T>(
     cancel: &CancelToken,
     waits: &[std::time::Duration],
     on_retry: &mut impl FnMut(usize, &SttError),
     mut attempt: impl FnMut() -> Result<T>,
 ) -> Result<T> {
+    retrying_within(RETRY_WITHIN, cancel, waits, on_retry, &mut attempt)
+}
+
+fn retrying_within<T>(
+    within: std::time::Duration,
+    cancel: &CancelToken,
+    waits: &[std::time::Duration],
+    on_retry: &mut impl FnMut(usize, &SttError),
+    attempt: &mut impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let started = std::time::Instant::now();
     let mut waits = waits.iter();
     let mut number = 1;
     loop {
         match attempt() {
-            Err(error) if error.is_transient() => {
+            Err(error) if error.is_transient() && started.elapsed() < within => {
                 let Some(wait) = waits.next() else {
                     return Err(error);
                 };
@@ -238,7 +258,14 @@ pub fn transcribe_with_provider(
             token,
             base_url,
             keyterms,
-        } => deepgram::transcribe_clipy(&input, token, base_url, keyterms),
+            ogg,
+        } => deepgram::transcribe_clipy(
+            &input,
+            token,
+            base_url,
+            keyterms,
+            ogg.as_deref().map(Vec::as_slice),
+        ),
     }
 }
 
@@ -445,6 +472,25 @@ mod retry_tests {
         assert!(result.unwrap_err().is_transient());
         assert_eq!(calls, 3);
         assert_eq!(retries, vec![2, 3]);
+    }
+
+    #[test]
+    fn a_slow_failure_is_not_sent_again_and_again() {
+        let cancel = CancelToken::new();
+        let mut calls = 0;
+        let result: Result<()> = retrying_within(
+            Duration::from_millis(30),
+            &cancel,
+            &[Duration::ZERO; 3],
+            &mut |_, _| {},
+            &mut || {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                Err(transient())
+            },
+        );
+        assert!(result.unwrap_err().is_transient());
+        assert_eq!(calls, 2);
     }
 
     #[test]

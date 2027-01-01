@@ -100,6 +100,7 @@ struct Atoms {
     net_wm_window_type_dock: Atom,
     net_wm_window_type_desktop: Atom,
     utf8_string: Atom,
+    gtk_frame_extents: Atom,
 }
 
 fn intern(conn: &RustConnection, name: &str) -> Result<Atom> {
@@ -119,6 +120,7 @@ impl Atoms {
             net_wm_window_type_dock: intern(conn, "_NET_WM_WINDOW_TYPE_DOCK")?,
             net_wm_window_type_desktop: intern(conn, "_NET_WM_WINDOW_TYPE_DESKTOP")?,
             utf8_string: intern(conn, "UTF8_STRING")?,
+            gtk_frame_extents: intern(conn, "_GTK_FRAME_EXTENTS")?,
         })
     }
 }
@@ -266,10 +268,15 @@ pub fn root_bounds() -> Option<(i32, i32, u32, u32)> {
     ))
 }
 
-fn window_rect(
+/// A window's client area in root coordinates, without the shadow a GTK
+/// window draws around itself (`gtk_frame_extents` is the
+/// `_GTK_FRAME_EXTENTS` atom): that margin belongs to the X window but not to
+/// what the user sees as the window. `None` when the window no longer exists.
+pub(crate) fn window_rect(
     conn: &RustConnection,
     root: Window,
     window: Window,
+    gtk_frame_extents: Atom,
 ) -> Option<(i32, i32, u32, u32)> {
     let geometry = conn.get_geometry(window).ok()?.reply().ok()?;
     let origin = conn
@@ -277,12 +284,34 @@ fn window_rect(
         .ok()?
         .reply()
         .ok()?;
-    Some((
-        origin.dst_x as i32,
-        origin.dst_y as i32,
-        geometry.width as u32,
-        geometry.height as u32,
+    let margins = property_u32s(conn, window, gtk_frame_extents, AtomEnum::CARDINAL.into());
+    Some(inside_margins(
+        (
+            origin.dst_x as i32,
+            origin.dst_y as i32,
+            geometry.width as u32,
+            geometry.height as u32,
+        ),
+        &margins,
     ))
+}
+
+/// `rect` less its left, right, top and bottom margins; unchanged when they
+/// are missing or leave nothing.
+fn inside_margins(rect: (i32, i32, u32, u32), margins: &[u32]) -> (i32, i32, u32, u32) {
+    let (x, y, width, height) = rect;
+    let &[left, right, top, bottom] = margins else {
+        return rect;
+    };
+    match (
+        width.checked_sub(left.saturating_add(right)),
+        height.checked_sub(top.saturating_add(bottom)),
+    ) {
+        (Some(inner_width), Some(inner_height)) if inner_width > 0 && inner_height > 0 => {
+            (x + left as i32, y + top as i32, inner_width, inner_height)
+        }
+        _ => rect,
+    }
 }
 
 /// Client-area geometry of a window in root coordinates; `None` when the
@@ -290,7 +319,7 @@ fn window_rect(
 pub fn window_geometry(id: u32) -> Option<(i32, i32, u32, u32)> {
     let (conn, screen_num) = connect().ok()?;
     let root = conn.setup().roots[screen_num].root;
-    window_rect(&conn, root, id)
+    window_geometry_on(&conn, root, id)
 }
 
 /// Whether the window is minimised (`_NET_WM_STATE_HIDDEN`) or unmapped.
@@ -350,7 +379,7 @@ pub fn list_windows() -> Result<Vec<X11Window>> {
         if title.is_empty() {
             continue;
         }
-        let Some((x, y, width, height)) = window_rect(&conn, root, id) else {
+        let Some((x, y, width, height)) = window_rect(&conn, root, id, atoms.gtk_frame_extents) else {
             continue;
         };
         if width < 2 || height < 2 {
@@ -431,7 +460,7 @@ pub fn window_geometry_on(
     root: Window,
     id: u32,
 ) -> Option<(i32, i32, u32, u32)> {
-    window_rect(conn, root, id)
+    window_rect(conn, root, id, intern(conn, "_GTK_FRAME_EXTENTS").ok()?)
 }
 
 fn intern_existing(conn: &RustConnection, name: &str) -> Option<Atom> {
@@ -540,6 +569,18 @@ pub fn activate_window(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gtk_window_is_measured_without_its_shadow() {
+        let rect = (100, 50, 852, 660);
+        assert_eq!(
+            inside_margins(rect, &[26, 26, 23, 29]),
+            (126, 73, 800, 608)
+        );
+        assert_eq!(inside_margins(rect, &[]), rect, "no such property");
+        assert_eq!(inside_margins(rect, &[1, 2]), rect, "not four margins");
+        assert_eq!(inside_margins(rect, &[500, 500, 0, 0]), rect, "nothing left");
+    }
 
     #[test]
     fn title_prefers_net_wm_name_and_falls_back_when_empty() {

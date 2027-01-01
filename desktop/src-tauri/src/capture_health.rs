@@ -198,6 +198,18 @@ pub(crate) struct AudioStateReport {
     /// Windows mic stream rebuilds during the take (`capture::mic_reopen`);
     /// `None` where no supervisor ran.
     pub mic_reopen: Option<crate::capture::mic_reopen::MicReopenStats>,
+    /// Sound that never reached the recording loop (macOS).
+    pub sound_gaps: Option<SoundGapReport>,
+}
+
+/// Sound missing from a take, from `capture::pump_input::SoundGaps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SoundGapReport {
+    pub mic_lost_ms: u64,
+    pub loopback_lost_ms: u64,
+    pub longest_ms: u64,
+    /// Recording time of the first gap; `None` when nothing was lost.
+    pub first_at_ms: Option<u64>,
 }
 
 /// Bounded like `recording_intent`: only the in-flight take and a few recent
@@ -243,6 +255,14 @@ pub(crate) fn apply_capture_health(diagnostics: &mut serde_json::Value, report: 
                 serde_json::json!(silence.reason.map(|r| r.as_str()));
             health["audio"]["mic_silent_ms"] = serde_json::json!(silence.silent_ms);
             health["audio"]["mic_signal_seen"] = serde_json::json!(silence.signal_seen);
+        }
+        if let Some(gaps) = audio.sound_gaps {
+            health["audio"]["mic_lost_ms"] = serde_json::json!(gaps.mic_lost_ms);
+            health["audio"]["loopback_lost_ms"] = serde_json::json!(gaps.loopback_lost_ms);
+            health["audio"]["longest_sound_gap_ms"] = serde_json::json!(gaps.longest_ms);
+            if let Some(at) = gaps.first_at_ms {
+                health["audio"]["first_sound_gap_ms"] = serde_json::json!(at);
+            }
         }
         if let Some(reopen) = &audio.mic_reopen {
             health["audio"]["mic_reopens"] = serde_json::json!(reopen.reopens);
@@ -447,6 +467,12 @@ mod tests {
                     reopens: 2,
                     reasons: vec!["stream_error", "digital_silence"],
                 }),
+                sound_gaps: Some(SoundGapReport {
+                    mic_lost_ms: 43_000,
+                    loopback_lost_ms: 53_000,
+                    longest_ms: 30_500,
+                    first_at_ms: Some(48_300),
+                }),
             }),
             screen_capture: Some(ScreenCaptureReport {
                 pixel_format: Some("bgra"),
@@ -458,6 +484,7 @@ mod tests {
                 stop_error_domain: None,
                 rejected_frames: 0,
                 rescaled_frames: 0,
+                dropped_frames: 3,
             }),
             video_encoder: Some("h264_nvenc"),
             video_ts_corrections: Some(7),
@@ -467,6 +494,12 @@ mod tests {
 
         apply_capture_health(&mut diagnostics, &report);
         assert_eq!(diagnostics["health"]["video_encoder"], "h264_nvenc");
+        let audio = &diagnostics["health"]["audio"];
+        assert_eq!(audio["mic_lost_ms"], 43_000);
+        assert_eq!(audio["loopback_lost_ms"], 53_000);
+        assert_eq!(audio["longest_sound_gap_ms"], 30_500);
+        assert_eq!(audio["first_sound_gap_ms"], 48_300);
+        assert_eq!(diagnostics["health"]["screen_capture"]["dropped_frames"], 3);
         assert_eq!(diagnostics["health"]["video_ts_corrections"], 7);
         assert_eq!(diagnostics["health"]["video_packets_dropped"], 1);
         assert_eq!(

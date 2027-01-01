@@ -16,10 +16,13 @@
 //! never fires later. A failed save runs the same migrations again on the
 //! next launch, with the same result.
 //!
+//! The first run also marks a new install ([`CLOUD_STAYS_KEY`]), so a default
+//! can change for new installs and leave everybody else's as it was.
+//!
 //! Keys and ids are logged, never values.
 
 use serde_json::Value;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::commands::SETTINGS_STORE;
@@ -28,6 +31,40 @@ use crate::commands::SETTINGS_STORE;
 const APPLIED_KEY: &str = "settings_migrations_applied";
 /// The app version that last ran the migrations.
 const VERSION_KEY: &str = "settings_app_version";
+
+/// `settings.json` key, official app: Clipy was first opened on this
+/// computer by a version that keeps Clipy Talk and Clipy Show on Clipy cloud
+/// (`local::settings::clipy_transcription_on`). Written once, by the first
+/// launch of a new install (or after "Start over as a new user"). Without it
+/// the model on the computer takes over by itself, as before.
+pub(crate) const CLOUD_STAYS_KEY: &str = "clipy_cloud_stays";
+
+/// `settings.json` keys that only an app somebody has opened before holds.
+/// The file itself proves nothing: a window can save it before `setup` runs.
+const USED_KEYS: &[&str] = &[
+    APPLIED_KEY,
+    VERSION_KEY,
+    "onboarding_completed",
+    "onboarding_dismissed",
+    "onboarding_resume",
+    "transcription_engine",
+    "transcription_model_auto",
+    "clipy_transcription",
+];
+
+/// Whether this is the first launch on this computer. `signed_in_before` is
+/// a saved session: an install from before the migrations (1.1.103) and from
+/// before setup has that and none of the keys.
+fn new_install(stored: impl Fn(&str) -> bool, signed_in_before: bool) -> bool {
+    !signed_in_before && !USED_KEYS.iter().any(|key| stored(key))
+}
+
+/// The saved session `auth.rs` keeps.
+fn session_saved<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.path()
+        .app_data_dir()
+        .is_ok_and(|dir| dir.join("session.json").exists())
+}
 
 /// What a migration may depend on.
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +173,10 @@ pub(crate) fn run<R: Runtime>(app: &AppHandle<R>) {
     let ran_by = store
         .get(VERSION_KEY)
         .and_then(|value| value.as_str().map(str::to_owned));
-    let plan = plan(applied, &machine(), |key| store.get(key), MIGRATIONS);
+    let machine = machine();
+    // Read before anything below writes a key.
+    let new_install = new_install(|key| store.has(key), session_saved(app));
+    let plan = plan(applied, &machine, |key| store.get(key), MIGRATIONS);
     if plan.writes.is_empty() && plan.applied == applied && ran_by.as_deref() == Some(version.as_str()) {
         return;
     }
@@ -147,6 +187,10 @@ pub(crate) fn run<R: Runtime>(app: &AppHandle<R>) {
             key = write.key,
             "settings migration overrode a stored setting"
         );
+    }
+    if machine.official && new_install {
+        store.set(CLOUD_STAYS_KEY, true);
+        tracing::info!("a new install: Clipy Talk and Clipy Show stay on Clipy cloud");
     }
     store.set(APPLIED_KEY, plan.applied);
     store.set(VERSION_KEY, version);
@@ -202,6 +246,23 @@ mod tests {
     fn a_value_already_stored_is_not_written_again() {
         let on = |_: &str| Some(Value::Bool(true));
         assert!(plan(0, &SLOW, on, MIGRATIONS).writes.is_empty());
+    }
+
+    #[test]
+    fn a_first_launch_is_a_new_install_although_a_window_saved_its_settings() {
+        assert!(new_install(|_| false, false));
+        assert!(new_install(|key| key == "selected_mic", false));
+    }
+
+    #[test]
+    fn an_app_that_was_opened_before_is_no_new_install() {
+        // An update from 1.1.103 or later, whatever its owner did in it.
+        assert!(!new_install(|key| key == APPLIED_KEY, false));
+        // An older one: signed in, or setup seen, or a model picked.
+        assert!(!new_install(|_| false, true));
+        for used in ["onboarding_completed", "onboarding_dismissed", "transcription_engine"] {
+            assert!(!new_install(|key| key == used, false), "{used}");
+        }
     }
 
     #[test]

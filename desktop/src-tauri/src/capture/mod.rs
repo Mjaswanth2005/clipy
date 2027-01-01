@@ -44,6 +44,7 @@ pub mod level;
 pub mod mic_reopen;
 pub mod mic_silence;
 pub mod output_size;
+pub mod pump_input;
 pub mod stream_health;
 
 #[cfg(target_os = "macos")]

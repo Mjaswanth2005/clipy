@@ -17,11 +17,12 @@
 //!     the same request `x11grab` makes, so the cost is the same: one copy
 //!     of the captured pixels out of shared memory.
 //!
-//!     Reading the root window (not the window itself) is deliberate and
-//!     matches Windows and macOS: what is recorded is what is on screen in
-//!     that rectangle, so the camera bubble and other overlays the user sees
-//!     are in the take, and an obscured part of the window is never read
-//!     from undefined contents.
+//!     A window take has the two modes of the Mac app (`WindowCaptureModeDto`).
+//!     "Only the window", the default, reads the window's own pixels: the
+//!     Composite extension keeps its picture off screen, so whatever covers it
+//!     never appears (`WindowPixels`). "Window and screen area" reads the root
+//!     window there: what is recorded is what is on screen in that rectangle,
+//!     the camera bubble included. Both follow the window as it moves.
 //!   * Mic — cpal's ALSA host. PipeWire and PulseAudio both serve ALSA's
 //!     `default` device, which follows the desktop's chosen input. Supervised
 //!     and reopened the same way as on Windows (`capture::mic_reopen`).
@@ -54,6 +55,7 @@ use cpal::{
 };
 use tokio::sync::mpsc;
 use x11rb::connection::Connection;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
@@ -64,7 +66,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::capture::failure::CaptureFailure;
 use crate::cursor_track::CaptureViewport;
-use crate::types::{CaptureSourceDto, CaptureSourcesDto};
+use crate::types::{CaptureSourceDto, CaptureSourcesDto, WindowCaptureModeDto};
 
 const TARGET_SAMPLE_RATE: u32 = crate::encoder::SAMPLE_RATE as u32;
 const TARGET_CHANNELS: u16 = crate::encoder::AUDIO_CHANNELS;
@@ -585,6 +587,7 @@ impl ScreenCapturer {
         fps: u32,
         source: Option<&CaptureSourceDto>,
         max_height: Option<u32>,
+        window_capture: WindowCaptureModeDto,
     ) -> Result<(Self, ScreenCaptureHandles)> {
         let source = source.cloned();
         tokio::task::spawn_blocking(move || {
@@ -594,7 +597,7 @@ impl ScreenCapturer {
             let started = if backend() == Backend::Wayland {
                 start_wayland(fps, source.as_ref(), max_height)
             } else {
-                start_x11(fps, source.as_ref(), max_height)
+                start_x11(fps, source.as_ref(), max_height, window_capture)
             };
             if let Err(err) = &started {
                 if matches!(
@@ -866,6 +869,23 @@ struct X11Grabber {
     cursor: bool,
     net_wm_state: Atom,
     net_wm_state_hidden: Atom,
+    gtk_frame_extents: Atom,
+    /// The recorded window's own picture, for a take of only the window.
+    window: Option<WindowPixels>,
+}
+
+/// A window's picture as the Composite extension keeps it, off screen and
+/// whole, whatever is on top of the window or beside the screen.
+#[derive(Clone, Copy, Debug)]
+struct WindowPixels {
+    /// The client window the user picked.
+    id: Window,
+    /// Its ancestor under the root (the window manager's frame, or itself):
+    /// the one that has a picture of its own.
+    top: Window,
+    /// The id each frame gives that picture. Named again for every frame,
+    /// because a resize or a remap replaces it.
+    pixmap: u32,
 }
 
 // SAFETY: the raw shared-memory pointer is owned by the grabber and only
@@ -922,6 +942,7 @@ impl X11Grabber {
             .is_some();
         let net_wm_state = intern(&conn, "_NET_WM_STATE")?;
         let net_wm_state_hidden = intern(&conn, "_NET_WM_STATE_HIDDEN")?;
+        let gtk_frame_extents = intern(&conn, "_GTK_FRAME_EXTENTS")?;
         // Layout changes (a mode switch, a monitor plugged or moved) arrive
         // as RandR events, so the capture loop re-reads the layout at once
         // rather than at its next once-a-second check, when a shrunk display
@@ -958,23 +979,20 @@ impl X11Grabber {
             cursor,
             net_wm_state,
             net_wm_state_hidden,
+            gtk_frame_extents,
+            window: None,
         })
     }
 
     /// The window's client area on the root, or `None` once it is gone.
     fn window_rect(&self, id: u32) -> Option<Rect> {
-        let geometry = self.conn.get_geometry(id).ok()?.reply().ok()?;
-        let origin = self
-            .conn
-            .translate_coordinates(id, self.root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
+        let (x, y, width, height) =
+            crate::linux_x11::window_rect(&self.conn, self.root, id, self.gtk_frame_extents)?;
         Some(Rect {
-            x: origin.dst_x as i32,
-            y: origin.dst_y as i32,
-            width: geometry.width as u32,
-            height: geometry.height as u32,
+            x,
+            y,
+            width,
+            height,
         })
     }
 
@@ -1055,16 +1073,35 @@ impl X11Grabber {
             None => Some(root),
         };
         let visible = readable.and_then(|readable| visible_within(rect, readable));
-        let mut out = match visible {
+        let mut out = self.read_padded(rect, visible, |grabber, part| grabber.read_root(part))?;
+        self.draw_cursor(&mut out, rect);
+        // The pointer may have been drawn past what was read.
+        if self.cursor && visible.is_none_or(|(part, _, _)| part != rect) {
+            blank_outside(&mut out, w, h, visible);
+        }
+        Ok(out)
+    }
+
+    /// `rect` as `len` BGRA bytes, `read` answering for its `visible` part
+    /// and black for the rest.
+    fn read_padded(
+        &mut self,
+        rect: Rect,
+        visible: Option<(Rect, u32, u32)>,
+        read: impl FnOnce(&mut Self, Rect) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let w = rect.width;
+        let len = (w as usize) * (rect.height as usize) * 4;
+        Ok(match visible {
             // The common case (a display, a region, a window wholly on
             // screen): the read is the frame, with no second copy.
             Some((part, _, _)) if part == rect => {
-                let mut pixels = self.read_root(part)?;
+                let mut pixels = read(self, part)?;
                 pixels.truncate(len);
                 pixels
             }
             Some((part, off_x, off_y)) => {
-                let pixels = self.read_root(part)?;
+                let pixels = read(self, part)?;
                 let mut out = vec![0u8; len];
                 let row = part.width as usize * 4;
                 for y in 0..part.height as usize {
@@ -1074,7 +1111,11 @@ impl X11Grabber {
                 out
             }
             None => vec![0u8; len],
-        };
+        })
+    }
+
+    /// Draws the pointer into a frame of the root's `rect`.
+    fn draw_cursor(&self, out: &mut [u8], rect: Rect) {
         if self.cursor {
             if let Some(c) = self
                 .conn
@@ -1083,9 +1124,9 @@ impl X11Grabber {
                 .and_then(|c| c.reply().ok())
             {
                 composite_cursor(
-                    &mut out,
-                    w,
-                    h,
+                    out,
+                    rect.width,
+                    rect.height,
                     (rect.x, rect.y),
                     (c.x as i32, c.y as i32),
                     (c.xhot as u32, c.yhot as u32),
@@ -1095,23 +1136,130 @@ impl X11Grabber {
                 );
             }
         }
-        // The pointer may have been drawn past what was read.
-        if self.cursor && visible.is_none_or(|(part, _, _)| part != rect) {
-            blank_outside(&mut out, w, h, visible);
-        }
+    }
+
+    /// `rect` (on the root) of a window take: the pixels of the window `only`
+    /// when it is set, the screen there otherwise.
+    fn grab_window(&mut self, rect: Rect, only: Option<Window>) -> Result<Vec<u8>> {
+        let Some(id) = only else {
+            return self.grab(rect);
+        };
+        let window = match self.window {
+            Some(window) if window.id == id && self.top_level(id) == Some(window.top) => window,
+            // First frame, or a window manager took the window over.
+            _ => self.own_pixels(id)?,
+        };
+        // An error of this request shows up as the read's.
+        self.conn
+            .composite_name_window_pixmap(window.top, window.pixmap)?;
+        let drawn = self.read_window(window, rect);
+        let _ = self.conn.free_pixmap(window.pixmap);
+        let mut out = drawn?;
+        self.draw_cursor(&mut out, rect);
         Ok(out)
+    }
+
+    /// Asks the server to keep `id`'s picture off screen (a compositing
+    /// window manager already does; asking twice is fine). It stops when this
+    /// connection closes, with the take.
+    fn own_pixels(&mut self, id: Window) -> Result<WindowPixels> {
+        let version = self
+            .conn
+            .composite_query_version(0, 4)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or_else(|| anyhow!("no X11 Composite extension to record a window by itself"))?;
+        if (version.major_version, version.minor_version) < (0, 2) {
+            bail!("the X11 Composite extension is too old to record a window by itself");
+        }
+        let top = self.top_level(id).ok_or_else(window_gone)?;
+        self.conn
+            .composite_redirect_window(top, Redirect::AUTOMATIC)?
+            .check()
+            .context("X11 RedirectWindow")?;
+        let window = WindowPixels {
+            id,
+            top,
+            pixmap: match self.window {
+                Some(before) => before.pixmap,
+                None => self.conn.generate_id()?,
+            },
+        };
+        self.window = Some(window);
+        Ok(window)
+    }
+
+    /// The ancestor of `id` that is a child of the root, `id` itself without
+    /// a window manager's frame. `None` once the window is gone.
+    fn top_level(&self, id: Window) -> Option<Window> {
+        let mut window = id;
+        // Frames nest once or twice; the bound only stops a broken tree.
+        for _ in 0..16 {
+            let parent = self.conn.query_tree(window).ok()?.reply().ok()?.parent;
+            if parent == self.root || parent == x11rb::NONE {
+                return Some(window);
+            }
+            window = parent;
+        }
+        None
+    }
+
+    /// `rect` (on the root) out of the window's named picture.
+    fn read_window(&mut self, window: WindowPixels, rect: Rect) -> Result<Vec<u8>> {
+        let geometry = self
+            .conn
+            .get_geometry(window.pixmap)?
+            .reply()
+            .context("X11 GetGeometry of the window's picture")?;
+        if geometry.depth != 24 && geometry.depth != 32 {
+            bail!("the window's picture is {}-bit", geometry.depth);
+        }
+        let frame = self
+            .conn
+            .get_geometry(window.top)?
+            .reply()
+            .context("X11 GetGeometry of the window")?;
+        // The picture starts at the frame's border, `border_width` outside
+        // its origin, which is what GetGeometry reports for a child of root.
+        let part = Rect {
+            x: rect.x - i32::from(frame.x),
+            y: rect.y - i32::from(frame.y),
+            ..rect
+        };
+        let picture = Rect {
+            x: 0,
+            y: 0,
+            width: geometry.width as u32,
+            height: geometry.height as u32,
+        };
+        let pixmap = window.pixmap;
+        self.read_padded(part, visible_within(part, picture), |grabber, part| {
+            grabber.read_drawable(pixmap, part)
+        })
     }
 
     /// Read a rectangle that lies entirely on the root.
     fn read_root(&mut self, part: Rect) -> Result<Vec<u8>> {
+        self.read_drawable(self.root, part)
+    }
+
+    /// Read a rectangle that lies entirely inside `drawable`: the root, or a
+    /// 24- or 32-bit pixmap, which store pixels the same way (`open`).
+    fn read_drawable(&mut self, drawable: u32, part: Rect) -> Result<Vec<u8>> {
         let bytes = part.width as usize * part.height as usize * 4;
         if self.shm_ok {
-            match self.read_root_shm(part, bytes) {
+            match self.read_shm(drawable, part, bytes) {
                 Ok(pixels) => return Ok(pixels),
                 // The rectangle is no longer on the root (a monitor was
                 // unplugged): not a shared-memory problem, so keep it on.
                 Err(err) if self.refresh_root().unwrap_or(false) => {
                     return Err(err.context("the X11 screen layout changed"));
+                }
+                // The window may have been resized or closed since it was
+                // measured, which says nothing about shared memory. Asked
+                // plainly this once, and measured again for the next frame.
+                Err(err) if drawable != self.root => {
+                    tracing::debug!("shared-memory read of the window failed: {err:#}");
                 }
                 Err(err) => {
                     tracing::warn!("MIT-SHM capture failed; using plain GetImage: {err:#}");
@@ -1126,7 +1274,7 @@ impl X11Grabber {
             .conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
-                self.root,
+                drawable,
                 part.x as i16,
                 part.y as i16,
                 part.width as u16,
@@ -1144,7 +1292,7 @@ impl X11Grabber {
         Ok(reply.data)
     }
 
-    fn read_root_shm(&mut self, part: Rect, bytes: usize) -> Result<Vec<u8>> {
+    fn read_shm(&mut self, drawable: u32, part: Rect, bytes: usize) -> Result<Vec<u8>> {
         if self.shm.as_ref().is_none_or(|s| s.size < bytes) {
             if let Some(mut old) = self.shm.take() {
                 old.release(&self.conn);
@@ -1157,7 +1305,7 @@ impl X11Grabber {
         let shm = self.shm.as_ref().expect("segment created above");
         self.conn
             .shm_get_image(
-                self.root,
+                drawable,
                 part.x as i16,
                 part.y as i16,
                 part.width as u16,
@@ -1193,7 +1341,13 @@ enum Target {
     /// A window, followed as it moves. The frame keeps the size the window
     /// had at the start (made even); a resized window is scaled to fit
     /// inside it.
-    Window { id: u32, width: u32, height: u32 },
+    Window {
+        id: u32,
+        width: u32,
+        height: u32,
+        /// Record the window's own pixels, not the screen where it is.
+        only: bool,
+    },
 }
 
 /// The display a display or region take is on. Checked once a second, on
@@ -1419,12 +1573,17 @@ impl FrameSource {
     }
 
     fn next(&mut self) -> Result<Vec<u8>> {
-        let (id, width, height) = match self.target {
+        let (id, width, height, only) = match self.target {
             Target::Fixed(rect) => {
                 let clip = self.anchor.map(|anchor| anchor.bounds);
                 return self.grabber.grab_within(rect, clip);
             }
-            Target::Window { id, width, height } => (id, width, height),
+            Target::Window {
+                id,
+                width,
+                height,
+                only,
+            } => (id, width, height, only.then_some(id)),
         };
         let state = match self.grabber.window_visible(id) {
             None => WindowState::Gone,
@@ -1448,10 +1607,10 @@ impl FrameSource {
                 match window_read(rect, width, height) {
                     WindowRead::Exact(exact) => {
                         self.publish_content(None);
-                        self.grabber.grab(exact)?
+                        self.grabber.grab_window(exact, only)?
                     }
                     WindowRead::Scaled(whole) => {
-                        let pixels = self.grabber.grab(whole)?;
+                        let pixels = self.grabber.grab_window(whole, only)?;
                         self.publish_content(Some(letterbox_placement(
                             (whole.width, whole.height),
                             (width, height),
@@ -1533,6 +1692,7 @@ impl FrameSource {
 fn resolve_target(
     grabber: &X11Grabber,
     source: Option<&CaptureSourceDto>,
+    window_capture: WindowCaptureModeDto,
 ) -> Result<(Target, Rect, (i32, i32), Option<DisplayAnchor>)> {
     let primary = || -> Result<(u32, (i32, i32, u32, u32))> {
         let displays = crate::linux_x11::list_displays()?;
@@ -1600,6 +1760,7 @@ fn resolve_target(
                     id: *id,
                     width,
                     height,
+                    only: window_capture == WindowCaptureModeDto::Window,
                 },
                 Rect { width, height, ..r },
                 (0, 0),
@@ -1616,10 +1777,11 @@ fn start_x11(
     fps: u32,
     source: Option<&CaptureSourceDto>,
     max_height: Option<u32>,
+    window_capture: WindowCaptureModeDto,
 ) -> Result<(ScreenCapturer, ScreenCaptureHandles)> {
     ensure_x11()?;
     let grabber = X11Grabber::open().map_err(|e| CaptureFailure::tag("x11_open_failed", e))?;
-    let (target, rect, display_origin, anchor) = resolve_target(&grabber, source)?;
+    let (target, rect, display_origin, anchor) = resolve_target(&grabber, source, window_capture)?;
     let origin = anchor
         .is_some()
         .then(|| Arc::new(parking_lot::Mutex::new((rect.x as f64, rect.y as f64))));
@@ -3336,7 +3498,7 @@ mod live_tests {
         let Some(_live) = live_display() else {
             return;
         };
-        let (capturer, mut handles) = ScreenCapturer::start(30, None, None).await.expect("start");
+        let (capturer, mut handles) = ScreenCapturer::start(30, None, None, WindowCaptureModeDto::Window).await.expect("start");
         assert!(handles.width >= 2 && handles.height >= 2);
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut frames = 0;
@@ -3366,7 +3528,7 @@ mod live_tests {
         };
         for fps in [30, 120] {
             let (capturer, mut handles) =
-                ScreenCapturer::start(fps, None, None).await.expect("start");
+                ScreenCapturer::start(fps, None, None, WindowCaptureModeDto::Window).await.expect("start");
             while handles.video_rx.try_recv().is_ok() {}
             let started = Instant::now();
             let mut frames = 0u32;
@@ -3454,7 +3616,7 @@ mod live_tests {
             .expect("the virtual monitor is listed")
             .id;
         let (capturer, mut handles) =
-            ScreenCapturer::start(30, Some(&CaptureSourceDto::Display { id }), None)
+            ScreenCapturer::start(30, Some(&CaptureSourceDto::Display { id }), None, WindowCaptureModeDto::Window)
                 .await
                 .expect("start");
         assert_eq!((handles.width, handles.height), (640, 360));
@@ -3510,7 +3672,7 @@ mod live_tests {
             .expect("the virtual monitor is listed")
             .id;
         let (capturer, mut handles) =
-            ScreenCapturer::start(30, Some(&CaptureSourceDto::Display { id }), None)
+            ScreenCapturer::start(30, Some(&CaptureSourceDto::Display { id }), None, WindowCaptureModeDto::Window)
                 .await
                 .expect("start");
         let origin = capturer
@@ -3588,6 +3750,69 @@ mod live_tests {
             *origin.lock()
         );
         assert_eq!(ended.get(), None);
+    }
+
+    /// A red window with a blue one on top of it: only the window records
+    /// red, the screen area records what covers it.
+    #[tokio::test]
+    async fn a_covered_window_records_its_own_pixels() {
+        use x11rb::protocol::xproto::{ConfigureWindowAux, CreateWindowAux, StackMode, WindowClass};
+        let Some(_live) = live_display() else {
+            return;
+        };
+        let (conn, screen_num) = crate::linux_x11::connect().unwrap();
+        let screen = &conn.setup().roots[screen_num];
+        // Override-redirect: placed as asked, whatever window manager runs.
+        let window = |x: i16, y: i16, pixel: u32| {
+            let id = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                screen.root,
+                x,
+                y,
+                200,
+                120,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new()
+                    .background_pixel(pixel)
+                    .override_redirect(1),
+            )
+            .unwrap();
+            conn.map_window(id).unwrap();
+            conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+                .unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+            id
+        };
+        let below = window(40, 40, 0xff_0000);
+        let above = window(80, 60, 0x00_00ff);
+        for (mode, covered) in [
+            (WindowCaptureModeDto::Window, [0, 0, 0xff]),
+            (WindowCaptureModeDto::Area, [0xff, 0, 0]),
+        ] {
+            let source = CaptureSourceDto::Window { id: below };
+            let (capturer, mut handles) = ScreenCapturer::start(30, Some(&source), None, mode)
+                .await
+                .expect("start");
+            let frame = tokio::time::timeout(Duration::from_secs(2), handles.video_rx.recv())
+                .await
+                .expect("a frame in time")
+                .expect("a frame");
+            assert_eq!((frame.width, frame.height), (200, 120));
+            // Under the window on top, 100 right and 60 down.
+            let i = ((60 * frame.width + 100) * 4) as usize;
+            assert_eq!(frame.bgra[i..i + 3], covered, "{mode:?}");
+            // Beside it, both show the window.
+            assert_eq!(frame.bgra[..3], [0, 0, 0xff], "{mode:?}");
+            capturer.stop().await.unwrap();
+        }
+        for id in [above, below] {
+            let _ = conn.destroy_window(id);
+        }
+        let _ = conn.flush();
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ export function ShowStep({ onBack, onNext }: { onBack: () => void; onNext: () =>
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const platform = talk?.platform ?? byPlatform({ mac: "mac" as const, windows: "windows" as const, linux: "linux" as const });
-  const defaultKey: TalkKey = platform === "mac" ? "right_option" : "right_shift";
+  const defaultKey: TalkKey = { mac: "option" as const, windows: "alt_win" as const, linux: "right_shift" as const }[platform];
   const on = talk !== null && hasKey(talk.key);
   const talkKey = on && talk ? talk.key : defaultKey;
   const unsupported = talk !== null && !(talk.supported && talk.showSupported);
@@ -105,7 +105,7 @@ export function ShowStep({ onBack, onNext }: { onBack: () => void; onNext: () =>
           say={
             <>
               <p className="text-[15px] text-ink-text">{rich.rich("say", { b: strong })}</p>
-              {talk?.key !== "control" && <p className="mt-2">{rich.rich("point", { point })}</p>}
+              {talk?.key !== "control" && talk?.key !== "ctrl_win" && <p className="mt-2">{rich.rich("point", { point })}</p>}
             </>
           }
           done={

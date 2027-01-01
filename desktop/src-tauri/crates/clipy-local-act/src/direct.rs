@@ -17,6 +17,7 @@ use crate::event::{ActEvent, Outcome, StepStatus, Timings};
 use crate::folder::{one_line, Confirmed, Folder, Step, Verdict};
 use crate::run::web_address;
 use crate::safety::{self, Action, ModeDecision, Risk};
+use crate::saved::{Draft, Taken, Unsaveable};
 use crate::sites::site;
 use crate::system;
 
@@ -103,6 +104,20 @@ struct Thing {
     browser: Option<String>,
 }
 
+impl Thing {
+    /// What can be saved of opening it for `task`.
+    fn draft(&self, task: &str) -> Result<Draft, Unsaveable> {
+        let mut taken = Taken::default();
+        let browser = self.browser.as_deref().map(Path::new);
+        let browser = browser.and_then(Path::file_stem).and_then(|b| b.to_str());
+        match self.app {
+            true => taken.opened(Some(&self.name), None, None),
+            false => taken.opened(None, self.places.first().map(String::as_str), browser),
+        }
+        taken.draft(task)
+    }
+}
+
 fn thing(what: &str, installed: impl FnOnce() -> Vec<App>) -> Option<Thing> {
     let page = |url: String| {
         let name = reqwest::Url::parse(&url).ok()?.host_str()?.to_string();
@@ -163,6 +178,7 @@ pub(crate) async fn run(
         target: Some(thing.name.clone()),
         app: thing.app,
         end: End::Done(format!("Opened {}.", thing.name)),
+        draft: Some(thing.draft(task)),
     };
     report(task, config, told, tx, started);
     true
@@ -197,6 +213,7 @@ async fn turn(
         label: command.label(),
         target: None,
         app: false,
+        draft: matches!(end, End::Done(_)).then_some(Err(Unsaveable::Dial)),
         end,
     };
     report(task, config, told, tx, started);
@@ -254,6 +271,8 @@ struct Told {
     /// The target is an app.
     app: bool,
     end: End,
+    /// What can be saved of it. None: nothing was done.
+    draft: Option<Result<Draft, Unsaveable>>,
 }
 
 enum End {
@@ -344,7 +363,9 @@ fn report(
             timings,
         }
     };
-    for event in [started, step, last] {
+    let draft = told.draft.map(ActEvent::repeatable);
+    let events = [Some(started), Some(step), draft, Some(last)];
+    for event in events.into_iter().flatten() {
         let _ = tx.send(event);
     }
 }
@@ -434,5 +455,26 @@ mod tests {
         for what in ["example.com in Firefox", "example.com in Arc"] {
             assert!(page(what).is_none(), "{what}");
         }
+    }
+
+    #[test]
+    fn what_was_opened_can_be_saved() {
+        let names: &[&str] = &["Safari", "Google Chrome", "Slack"];
+        let opened = |what: &str| {
+            let thing = thing(what, || apps(names)).unwrap();
+            let draft = thing.draft("open it")?;
+            let dir = tempfile::tempdir().unwrap();
+            let tasks = crate::SavedTasks::new(dir.path());
+            let task = tasks.save(&draft, "It", Vec::new()).unwrap();
+            Ok(task.ready(Vec::new()).unwrap()[0].label())
+        };
+        assert_eq!(opened("Slack"), Ok("Open Slack".into()));
+        let page = "Open https://example.com/a".to_string();
+        assert_eq!(opened("example.com/a"), Ok(page.clone()));
+        // In the same browser the next time.
+        let chrome = format!("{page} in Google Chrome");
+        assert_eq!(opened("example.com/a in Chrome"), Ok(chrome));
+        let private = opened("example.com/?token=abc");
+        assert_eq!(private, Err(Unsaveable::Address));
     }
 }

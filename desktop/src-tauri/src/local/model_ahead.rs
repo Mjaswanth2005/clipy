@@ -139,6 +139,12 @@ pub(crate) fn push(samples: &[f32], rate: u32, pts: u64) {
     }
 }
 
+/// The take's audio has ended: what the mixer hands over next is another
+/// take's.
+pub(crate) fn end_audio() {
+    ACTIVE.store(false, Ordering::Relaxed);
+}
+
 /// The take's 16 kHz audio and the transcriber that worked through it, when
 /// both are complete and the transcriber used `model`. Call once the capture
 /// pump has stopped (after `metadata.json` exists). Blocking: waits for the
@@ -218,7 +224,7 @@ fn feed(rx: Receiver<Chunk>, ahead: Ahead) -> Fed {
 
 /// Where a chunk goes on the copy's timeline.
 #[derive(Debug, PartialEq, Eq)]
-enum Place {
+pub(super) enum Place {
     /// Right after the last chunk.
     Next,
     /// After this many samples of silence (a gap in the audio clock).
@@ -230,13 +236,13 @@ enum Place {
 /// Keeps the copy on the recording's audio clock, so a word in the copy is
 /// at the same time as in the file.
 #[derive(Debug, Default)]
-struct AudioClock {
+pub(super) struct AudioClock {
     /// The input sample the next chunk should start at, and the rate.
     next: Option<(u64, u32)>,
 }
 
 impl AudioClock {
-    fn place(&mut self, pts: u64, len: u64, rate: u32) -> Place {
+    pub(super) fn place(&mut self, pts: u64, len: u64, rate: u32) -> Place {
         // The take's audio starts at 0: anything before its first chunk is
         // silence in the file too.
         let expected = match self.next {

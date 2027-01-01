@@ -42,6 +42,14 @@
 //! only: on X11 a grab of Space would take the whole keyboard until Space is
 //! let go (see `talk.rs`, `keep_space_filter`).
 //!
+//! On the Mac it can also take a talk key that is a modifier
+//! ([`SwallowKey::Modifier`]), so a key of Clipy's wins over an app that
+//! listens for the same one: the second tap of a double tap (Option twice opens
+//! Claude, Control twice starts Apple's dictation), and Fn for as long as it is
+//! a talk key. That filter sits below every app's own listener
+//! (`kCGHIDEventTap`). The keys pressed with it still carry the modifier, so
+//! shortcuts and accents keep working.
+//!
 //! No stuck keys: a keyUp is swallowed only when its keyDown was, and a press
 //! that was already down when the filter started is let through whole. When
 //! the filter is removed while a swallowed Esc is still held, it stays until
@@ -117,6 +125,11 @@ impl Gate {
         std::mem::take(&mut self.pressed) || self.held_swallowed
     }
 
+    /// The key is down and the app in front does not know.
+    pub(crate) fn held(&self) -> bool {
+        self.held_swallowed
+    }
+
     /// The owner no longer wants Esc: new presses go through.
     pub(crate) fn finish(&mut self) {
         self.live = false;
@@ -142,6 +155,19 @@ pub(crate) enum SwallowKey {
     /// or ends a hands-free take (`talk.rs`), and the app in front must not
     /// type a space or run its own Ctrl+Space, Option+Space shortcut.
     Space,
+    /// Mac only: a talk key that is a modifier.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Modifier(ModifierKey),
+}
+
+/// A modifier as `flagsChanged` events name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct ModifierKey {
+    /// Its virtual keycodes: both sides, or the one that talks.
+    pub(crate) keycodes: &'static [i64],
+    /// The flag that is set while it is down.
+    pub(crate) flag: u64,
 }
 
 impl SwallowKey {
@@ -151,6 +177,7 @@ impl SwallowKey {
         match self {
             Self::Escape => 0x35,
             Self::Space => 0x31,
+            Self::Modifier(key) => key.keycodes[0],
         }
     }
 
@@ -160,6 +187,8 @@ impl SwallowKey {
         match self {
             Self::Escape => 0x1B,
             Self::Space => 0x20,
+            // Never started off the Mac. 0 is no key.
+            Self::Modifier(_) => 0,
         }
     }
 
@@ -169,6 +198,7 @@ impl SwallowKey {
         match self {
             Self::Escape => 0xff1b,
             Self::Space => 0x0020,
+            Self::Modifier(_) => 0,
         }
     }
 }
@@ -254,7 +284,14 @@ impl EscSwallow {
         self.shared.gate.lock().escape()
     }
 
-    /// Whether the filter is in place (for tests and logs).
+    /// Whether the filter holds its key right now: down, and kept from the
+    /// app in front.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn held(&self) -> bool {
+        self.shared.gate.lock().held()
+    }
+
+    /// Whether the filter is in place.
     #[allow(dead_code)]
     pub(crate) fn installed(&self) -> bool {
         self.shared.installed.load(Ordering::SeqCst)
@@ -277,15 +314,19 @@ mod backend {
     use std::ffi::c_void;
     use std::sync::atomic::AtomicPtr;
 
+    const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     /// kCGEventTapOptionDefault: an active filter, not listen-only.
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_EVENT_KEY_UP: u32 = 11;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
     const K_CG_KEYBOARD_EVENT_KEYCODE: i32 = 9;
+    /// The keyboard itself, before any filter.
+    const K_CG_HID_SYSTEM_STATE: u32 = 1;
 
     type TapCallback = unsafe extern "C" fn(
         proxy: *mut c_void,
@@ -306,6 +347,8 @@ mod backend {
         ) -> *mut c_void;
         fn CGEventTapEnable(tap: *mut c_void, enable: bool);
         fn CGEventGetIntegerValueField(event: *mut c_void, field: i32) -> i64;
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
+        fn CGEventSourceFlagsState(state_id: u32) -> u64;
         fn CGEventSourceKeyState(state_id: u32, key: u16) -> bool;
     }
 
@@ -354,7 +397,29 @@ mod backend {
                 if !tap.is_null() {
                     unsafe { CGEventTapEnable(tap, true) };
                 }
+                // Let go while the tap was off: nothing else will say so, and
+                // the take would go on listening.
+                if let SwallowKey::Modifier(key) = context.shared.key {
+                    if unsafe { CGEventSourceFlagsState(K_CG_HID_SYSTEM_STATE) } & key.flag == 0 {
+                        context.shared.on_key(false);
+                    }
+                }
                 event
+            }
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let SwallowKey::Modifier(key) = context.shared.key else { return event };
+                if event.is_null()
+                    || !key
+                        .keycodes
+                        .contains(&unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) })
+                {
+                    return event;
+                }
+                if context.shared.on_key(unsafe { CGEventGetFlags(event) } & key.flag != 0) {
+                    std::ptr::null_mut()
+                } else {
+                    event
+                }
             }
             K_CG_EVENT_KEY_DOWN | K_CG_EVENT_KEY_UP => {
                 if event.is_null()
@@ -384,7 +449,10 @@ mod backend {
         }
         // Seeded before the tap is on: a press already down is the app's.
         // A press that lands between the two is seen by the tap.
-        let already_down = unsafe { CGEventSourceKeyState(0, shared.key.mac_keycode() as u16) };
+        let already_down = match shared.key {
+            SwallowKey::Modifier(key) => unsafe { CGEventSourceFlagsState(0) & key.flag != 0 },
+            key => unsafe { CGEventSourceKeyState(0, key.mac_keycode() as u16) },
+        };
         {
             let mut gate = shared.gate.lock();
             if !gate.is_live() {
@@ -397,13 +465,19 @@ mod backend {
             tap: AtomicPtr::new(std::ptr::null_mut()),
         });
         let context_ptr = &*context as *const Context as *mut c_void;
-        let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_KEY_UP);
+        let (place, mask) = match shared.key {
+            SwallowKey::Modifier(_) => (K_CG_HID_EVENT_TAP, 1u64 << K_CG_EVENT_FLAGS_CHANGED),
+            _ => (
+                K_CG_SESSION_EVENT_TAP,
+                (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_KEY_UP),
+            ),
+        };
         // SAFETY: plain CoreGraphics/CoreFoundation calls; every object made
         // here is released below, after the tap is invalidated, and the
         // context outlives the tap.
         unsafe {
             let tap = CGEventTapCreate(
-                K_CG_SESSION_EVENT_TAP,
+                place,
                 K_CG_HEAD_INSERT_EVENT_TAP,
                 K_CG_EVENT_TAP_OPTION_DEFAULT,
                 mask,

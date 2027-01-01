@@ -47,11 +47,12 @@ mod whisper_engine;
 #[cfg(test)]
 mod test_server;
 
+pub use chunking::TimedWord;
 pub use audio::{read_wav, read_wav_bytes, wav_from_pcm, SAMPLE_RATE};
 pub use error::{transient_status, ProviderError, Result, SttError};
 pub use local::{
     prewarm_local, set_idle_unload, shutdown, transcribe_local, transcribe_local_with_words,
-    unload_idle, LOCAL_ENGINE_AVAILABLE, WHISPER_ENGINE_AVAILABLE,
+    unload_idle, words_local, LOCAL_ENGINE_AVAILABLE, WHISPER_ENGINE_AVAILABLE,
 };
 pub use models::{
     default_model_dir, download_model, download_spec, model_status, partial_bytes, remove_model,

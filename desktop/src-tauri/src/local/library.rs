@@ -15,7 +15,6 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
@@ -371,7 +370,7 @@ pub(super) fn sealed(dir: &Path) -> bool {
 pub(super) fn still_processing<R: Runtime>(app: &AppHandle<R>, dir: &Path) -> bool {
     stage_still_processing(
         &stage_of(dir),
-        app.state::<super::LocalState>().busy.load(Ordering::SeqCst),
+        app.state::<super::LocalState>().busy(),
     )
 }
 
@@ -427,7 +426,7 @@ pub(super) fn export_refusal(kind: ExportKind, dir: &Path, busy: bool) -> Option
 }
 
 fn local_busy<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.state::<super::LocalState>().busy.load(Ordering::SeqCst)
+    app.state::<super::LocalState>().busy()
 }
 
 /// Asks where to save, starting in Downloads, as a sheet on the window

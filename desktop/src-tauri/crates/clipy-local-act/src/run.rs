@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::backup;
 use crate::command::{quote, Button, Command, Place};
-use crate::config::{self, ActConfig, Mode, WindowRef};
+use crate::config::{self, ActConfig, Before, Mode, WindowRef};
 use crate::control::{Control, Said, Stopped};
 use crate::desk::{belongs_to_the_system, whole_control, Desk, TICK};
 use crate::driver::{self, Client, DriverError, Reply as Answer};
@@ -25,16 +25,20 @@ use crate::guide;
 use crate::history::History;
 use crate::instant::Closes;
 use crate::look::{is_switch, takes_text, Element, Look, Window};
+use crate::orders::{self, Orders};
 use crate::parse::{ParseError, Stream};
 use crate::pick;
-use crate::planner::{prompt, PlanError, Planner, Short};
+use crate::planner::{prompt, PlanError, Planner, Reply, Short};
 use crate::pointed::{self, Pointed};
 use crate::recording::{clean_up, Recording};
-use crate::safety::{self, Action, Classification, ModeDecision, Risk, RiskKind, Target};
-use crate::saved::{Taken, Unsaveable};
+use crate::safety::{self, Action, Classification, ModeDecision, Risk, RiskKind, Target, Weight};
+use crate::saved::{Draft, SavedStep, Taken, Unsaveable};
+use crate::script::Script;
 use crate::teach;
 
 mod repeat;
+mod script;
+mod sign_in;
 
 /// The same press on the same control is not sent again this soon when
 /// nothing changed in between.
@@ -47,9 +51,22 @@ const LAST_ANSWER: Duration = Duration::from_millis(250);
 const FEW: usize = 8;
 /// A control that is smaller than this one way can be an icon or a button.
 const ICON: f64 = 64.0;
+/// Answers looked back at for the same one to the same window, so also the
+/// most windows a circle can lead through and still be seen as one. Two are
+/// enough for something that is opened and shut in turns.
+const TRIED: usize = 8;
 /// Turns in a row that did nothing, then it asks instead of going on.
 const IDLE_TURNS: u32 = 8;
+/// Answers in a row that left the window as it was, whatever they were: so
+/// many and it is told, so many and the person is asked.
+const SAME_SAY: u32 = 2;
+const SAME_END: u32 = 6;
+/// So many of them, or of the answers that cannot be used, and a stronger
+/// model goes on.
+const STUCK: u32 = 2;
 const MAX_TURNS: u32 = 80;
+/// How long a control that is asked for by name may take to show up.
+const SHOWS_UP: Duration = Duration::from_millis(700);
 /// A tutorial has more steps than a task that someone says.
 const MAX_GUIDE_TURNS: u32 = 240;
 /// Answers in a row that were not commands, or did not come.
@@ -73,6 +90,9 @@ enum End {
     Failed(String),
     /// This part of the task cannot be done here. The next one still can.
     Cannot(String),
+    /// A test script: is it as the step expects? The words that show it, or
+    /// what is there instead.
+    Judged(Result<(), String>),
     /// Not the end: the person said something that matters now.
     Heard,
 }
@@ -83,9 +103,11 @@ impl From<Stopped> for End {
     }
 }
 
+const DRIVER_STOPPED: &str = "The computer-use driver stopped. Nothing more was done.";
+
 impl From<DriverError> for End {
     fn from(_: DriverError) -> End {
-        End::Failed("The computer-use driver stopped. Nothing more was done.".into())
+        End::Failed(DRIVER_STOPPED.into())
     }
 }
 
@@ -95,6 +117,8 @@ enum Flow {
     Next,
     /// They were written for a window that is another one now.
     LookAgain,
+    /// Nothing: what they build on did not work.
+    Stop,
 }
 
 /// What a command that needed no model is for.
@@ -162,6 +186,30 @@ struct Began {
     refused: u32,
 }
 
+/// Does a step need a question?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Goes {
+    Ahead,
+    Asks,
+    /// It is known now what the words order, and knowing took a while.
+    LookAgain,
+}
+
+/// What the person's words order, from the model that reads only them.
+enum Reading {
+    Asked(Asked),
+    Read(Orders),
+}
+
+/// Ends with the run.
+struct Asked(JoinHandle<Option<Orders>>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Run {
     config: ActConfig,
     /// What to do now: all of the task, or the part of it that was said last.
@@ -181,6 +229,7 @@ struct Run {
     used_up: Option<String>,
     /// To be said when a model is needed: the backup is the one from the start.
     ahead: Option<ActEvent>,
+    asked_ahead: Option<AskedAhead>,
     recording: Option<Recording>,
     /// The recording has begun.
     filming: bool,
@@ -195,6 +244,13 @@ struct Run {
     slept: u32,
     /// Every command of this answer worked and could be seen to.
     all_worked: bool,
+    /// The newest answers, each with the window it was for.
+    tried: VecDeque<(Look, String)>,
+    /// The last answer was one that this window had before.
+    circles: bool,
+    /// An answer that was carried out except for its done, and whether the
+    /// model was told so already.
+    unsure: Option<(Vec<Command>, bool)>,
     n: u32,
     /// Lines that were commands, not words.
     steps: u32,
@@ -203,6 +259,12 @@ struct Run {
     touched: Option<(u64, u32)>,
     /// Where the run left the pointer (Drive).
     cursor: Option<(f64, f64)>,
+    /// What was typed into a terminal and not run yet, and its window.
+    command: Option<(u64, String)>,
+    /// The words that were read, and what they order.
+    orders: Option<(String, Reading)>,
+    /// The window the task began in.
+    first_window: Option<(i64, u64)>,
     /// What the person said no to.
     said_no: Vec<String>,
     refused: u32,
@@ -223,6 +285,25 @@ struct Run {
     sending: Option<JoinHandle<Result<Answer, DriverError>>>,
     /// What it did, to do it again.
     taken: Taken,
+    /// It does a saved task again.
+    repeated: bool,
+    /// It runs a test script.
+    in_script: bool,
+    /// Only `pass` or `fail` is asked for now.
+    judging: bool,
+    /// The script when it is over, with how each step was done.
+    scripted: Option<Script>,
+    /// A login's text that is typed right now.
+    filling: Option<sign_in::Filling>,
+    sign_ins: sign_in::SignIns,
+    /// At its limit, and there is no other. A script goes on without one.
+    model_gone: bool,
+    /// Passwords that stand in the script.
+    made_up: Vec<String>,
+    /// One of them was typed where it can be read.
+    typed_openly: bool,
+    /// Test sites that a script names on a line of their own.
+    tests: Vec<String>,
     /// A repeated task: it is in the window it began in.
     entered: bool,
     /// Guide: how many steps its material has, and the one it is at.
@@ -269,7 +350,7 @@ pub(crate) async fn run(
         let (ready, plan) = tokio::join!(ready, guide::plan(&task, &config));
         ready.and_then(|ready| Ok((ready, plan?)))
     };
-    let ((desk, planner, on_backup), planned) = match control.or_stop(ready).await {
+    let (ready, planned) = match control.or_stop(ready).await {
         Ok(Ok(ready)) => ready,
         Ok(Err(why)) => return fail(why, Some(&mut folder)),
         Err(Stopped) => {
@@ -286,10 +367,21 @@ pub(crate) async fn run(
             return;
         }
     };
+    let Ready {
+        desk,
+        planner,
+        on_backup,
+        asked_ahead,
+    } = ready;
     let mut run = Run {
         pointed: config.pointed.clone(),
         history: {
-            let mut history = History::new(&task, &config.before, planner.sees());
+            let mut history = History::new(
+                &task,
+                &config.before,
+                planner.sees(),
+                config.words_first && config.mode != Mode::Guide,
+            );
             history.taught(&teach::told(&task, &config.taught, true));
             if let (Some(guide), Some(planned)) = (&config.guide, &planned) {
                 history.guides(&guide::told(&guide.material, &planned.plan));
@@ -299,6 +391,16 @@ pub(crate) async fn run(
         meant: teach::meant(&task, &config.taught),
         deadline: Instant::now() + config.limits.max_duration,
         started,
+        repeated: config.repeat.is_some(),
+        in_script: config.script.is_some(),
+        judging: false,
+        scripted: None,
+        filling: None,
+        sign_ins: sign_in::SignIns::default(),
+        model_gone: false,
+        made_up: Vec::new(),
+        typed_openly: false,
+        tests: Vec::new(),
         config,
         said: vec![task.clone()],
         task,
@@ -309,6 +411,7 @@ pub(crate) async fn run(
         desk,
         planner,
         used_up: None,
+        asked_ahead,
         ahead: None,
         recording: None,
         filming: false,
@@ -317,11 +420,17 @@ pub(crate) async fn run(
         opened: 0,
         slept: 0,
         all_worked: true,
+        tried: VecDeque::new(),
+        circles: false,
+        unsure: None,
         n: 0,
         steps: 0,
         last: None,
         touched: None,
         cursor: None,
+        command: None,
+        orders: None,
+        first_window: None,
         said_no: Vec::new(),
         refused: 0,
         notes: Vec::new(),
@@ -355,12 +464,69 @@ pub(crate) async fn run(
 /// A click into a field did not leave the keyboard there.
 const FOCUS_MOVED: &str = "focus_moved";
 
+fn no_further() -> End {
+    let summary = "It does not get any further. What should it do?";
+    End::Finished(Outcome::Question, summary.into())
+}
+
+/// Is this an answer that only gives something time?
+fn only_waits(answer: &str) -> bool {
+    let mut lines = answer.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.all(|l| l.starts_with("wait ") || l.starts_with("say "))
+}
+
+/// The same command, whatever it says beside it.
+fn alike(a: &Command, b: &Command) -> bool {
+    use Command::{Done, Say};
+    a == b
+        || matches!(
+            (a, b),
+            (Done { .. }, Done { .. }) | (Say { .. }, Say { .. })
+        )
+}
+
 /// What a run needs before it can look at anything.
-/// True: the first model is known to be at its limit, so this is the backup.
-pub(crate) type Warm = Result<(Desk, Planner, bool), String>;
+pub(crate) struct Ready {
+    desk: Desk,
+    planner: Planner,
+    /// The first model is known to be at its limit, so this is the backup.
+    on_backup: bool,
+    asked_ahead: Option<AskedAhead>,
+}
+
+pub(crate) type Warm = Result<Ready, String>;
+
+/// A question that was asked before the person was known to be done.
+struct AskedAhead {
+    task: String,
+    before: Vec<Before>,
+    look: Look,
+    reply: Reply,
+}
+
+impl AskedAhead {
+    /// The speech model can end the same words another way the second time, or
+    /// begin them small. Within them every sign counts: "foo.bar" is not
+    /// "foo:bar", and what is to be typed is typed as it was said.
+    fn is_for(&self, task: &str, before: &[Before]) -> bool {
+        let words = |text: &str| -> (String, String) {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = text.trim_end_matches(['.', ',', '!', '?', '…', '।']);
+            let mut rest = text.chars();
+            let first = rest.next().map(|c| c.to_lowercase().collect());
+            (first.unwrap_or_default(), rest.as_str().to_string())
+        };
+        self.before == before && words(&self.task) == words(task)
+    }
+}
 
 async fn warm_up(config: &ActConfig) -> Warm {
-    let new = |planner| Planner::new(planner, prompt::system(config.mode));
+    let new = |planner| {
+        Planner::new(
+            planner,
+            prompt::system(config.mode, config.script.is_some(), config.words_first),
+        )
+    };
     let backup = config.backup.as_ref();
     let backup = backup.filter(|_| backup::used_up(&config.planner).is_some());
     // One that cannot be used is no reason not to ask the first again.
@@ -371,7 +537,12 @@ async fn warm_up(config: &ActConfig) -> Warm {
         None => new(&config.planner).map_err(|PlanError(why)| why)?,
     };
     planner.warm();
-    Ok((start_driver(config).await?, planner, on_backup))
+    Ok(Ready {
+        desk: start_driver(config).await?,
+        planner,
+        on_backup,
+        asked_ahead: None,
+    })
 }
 
 /// The same while the person still says what they want. The driver's first
@@ -381,15 +552,67 @@ async fn warm_up(config: &ActConfig) -> Warm {
 /// memory, until it is asked.
 pub(crate) async fn warm_ahead(config: ActConfig) -> Warm {
     std::thread::spawn(safety::prepare);
-    let (mut desk, planner, on_backup) = warm_up(&config).await?;
-    if desk.choose(config.focus.as_ref()).await.is_ok() {
-        if let Ok(look) = desk.look(false).await {
+    let mut ready = warm_up(&config).await?;
+    if ready.desk.choose(config.focus.as_ref()).await.is_ok() {
+        if let Ok(look) = ready.desk.look(false).await {
             if let (Some(picker), Some(controls)) = (config.picker, pick::controls(&look)) {
                 tokio::task::spawn_blocking(move || picker.0.ready(&controls));
             }
         }
     }
-    Ok((desk, planner, on_backup))
+    Ok(ready)
+}
+
+/// Asks the model what to do for the words so far, once `warm` is there. The
+/// answer waits in what comes back, and nothing of it is done here.
+pub(crate) async fn ask_ahead(
+    warm: JoinHandle<Warm>,
+    config: ActConfig,
+    task: String,
+    before: Vec<Before>,
+) -> Warm {
+    let mut ready = warm.await.map_err(|_| "It could not get ready.")??;
+    let known = ready.asked_ahead.as_ref();
+    if ready.on_backup || known.is_some_and(|a| a.is_for(&task, &before)) {
+        return Ok(ready);
+    }
+    ready.asked_ahead = None;
+    if !matches!(config.mode, Mode::Background | Mode::Drive)
+        || (!before.is_empty() && crate::sentence::leans_back(&task))
+    {
+        return Ok(ready);
+    }
+    let _ = ready.desk.choose(config.focus.as_ref()).await;
+    // What needs no model is not asked about.
+    let front = ready.desk.window().map_or("", |w| &w.app);
+    let meant = teach::meant(&task, &config.taught);
+    if crate::instant::in_front(&meant, front).is_some()
+        || crate::system::command(&meant, Some(front)).is_some()
+    {
+        return Ok(ready);
+    }
+    let Ok(look) = ready.desk.look(true).await else {
+        return Ok(ready);
+    };
+    // As for any other question (`look_to_plan`). A web page's list always
+    // says that it may not be whole.
+    if look.window.id == 0 || (look.truncated && look.elements.len() < FEW) {
+        return Ok(ready);
+    }
+    if matches!(pick::find(&meant, &look), pick::Found::One(_)) {
+        return Ok(ready);
+    }
+    let mut history = History::new(&task, &before, ready.planner.sees(), config.words_first);
+    history.taught(&teach::told(&task, &config.taught, true));
+    let reply = ready.planner.ask(history.add(&look, None, &[]));
+    ready.planner.warm_next();
+    ready.asked_ahead = Some(AskedAhead {
+        task,
+        before,
+        look,
+        reply,
+    });
+    Ok(ready)
 }
 
 async fn start_driver(config: &ActConfig) -> Result<Desk, String> {
@@ -430,6 +653,9 @@ impl Run {
         self.begin().await;
         if let Some(steps) = self.config.repeat.take() {
             return self.repeat(steps).await;
+        }
+        if let Some(script) = self.config.script.take() {
+            return self.script(script).await;
         }
         // "No, in Brave" alone says nothing to someone who was not there.
         let mut fits = self.config.before.is_empty()
@@ -526,6 +752,8 @@ impl Run {
         }
         // They decide anew, so an earlier no does not stand in the way.
         self.said_no.clear();
+        self.tried.clear();
+        self.unsure = None;
         self.task = words.join(" ");
         self.meant = teach::meant(&self.task, &self.config.taught);
         self.said.extend(words);
@@ -587,7 +815,10 @@ impl Run {
         let commands = alone
             .then_some(&task)
             .and_then(|task| crate::instant::in_front(task, front));
-        self.system(&task).await?;
+        // A look does nothing, and the words are still those of the step.
+        if !self.judging {
+            self.system(&task).await?;
+        }
         let mut seen = None;
         if alone {
             if commands.is_none() {
@@ -620,6 +851,8 @@ impl Run {
         let mut idle = 0;
         let mut bad = 0;
         let mut busy = 0;
+        let mut same = 0;
+        let mut first = true;
         loop {
             self.limits()?;
             if self.hold().await? {
@@ -628,11 +861,12 @@ impl Run {
             if self.control.is_corrected() {
                 return Err(End::Heard);
             }
-            let most = match self.config.guide {
-                Some(_) => MAX_GUIDE_TURNS,
-                None => MAX_TURNS,
+            let (most, turns) = match self.config.guide {
+                Some(_) => (MAX_GUIDE_TURNS, self.turns),
+                None if self.in_script => (script::STEP_TURNS, self.turns - self.began.turns),
+                None => (MAX_TURNS, self.turns),
             };
-            if self.turns >= most {
+            if turns >= most {
                 return Err(End::Finished(
                     Outcome::Limit,
                     "It stopped at its limit.".into(),
@@ -650,6 +884,20 @@ impl Run {
                     self.look_to_plan().await?
                 }
             };
+            // A guide waits for the person, who takes the time they need.
+            if self.config.mode.acts() && !std::mem::take(&mut first) {
+                match self.tried.back() {
+                    Some((old, _)) if look.differs(old) => same = 0,
+                    Some((_, answer)) if !only_waits(answer) => same += 1,
+                    _ => {}
+                }
+                if same >= SAME_END {
+                    return Err(no_further());
+                }
+                if same >= SAME_SAY && !self.circles {
+                    self.notes.push(format!("The window has been the same for {same} answers in a row: there is nothing more to scroll to or wait for. Do the task with what is in the list now, or ask."));
+                }
+            }
             let before = (self.landed, self.steps);
             match self.turn(&look).await? {
                 Ok(()) => (bad, busy) = (0, 0),
@@ -675,20 +923,29 @@ impl Run {
                     if bad >= BAD_ANSWERS {
                         return Err(End::Failed(self.names_both(why)));
                     }
+                    // Being asked too often is about the plan, not the model.
+                    if bad == STUCK && busy == 0 {
+                        self.planner.stronger();
+                    }
                 }
             }
             if self.config.mode == Mode::Preview && bad == 0 {
                 let summary = format!("Nothing was done. {} steps planned.", self.steps);
                 return Err(End::Finished(Outcome::Done, summary));
             }
-            idle = if (self.landed, self.steps) == before {
+            idle = if self.circles || (self.landed, self.steps) == before {
                 idle + 1
             } else {
                 0
             };
+            if idle == 1 {
+                self.history.with_pictures();
+            }
+            if idle == STUCK {
+                self.planner.stronger();
+            }
             if idle >= IDLE_TURNS {
-                let summary = "It does not get any further. What should it do?";
-                return Err(End::Finished(Outcome::Question, summary.into()));
+                return Err(no_further());
             }
         }
     }
@@ -867,6 +1124,7 @@ impl Run {
     fn go_on_with_backup(&mut self, until: Option<SystemTime>) -> Result<(), End> {
         let name = backup::name(&self.config.planner);
         if let Some(first) = &self.used_up {
+            self.model_gone = true;
             let message = format!("{first}'s limit is reached, and so is {name}'s.");
             return Err(End::Failed(message));
         }
@@ -876,13 +1134,20 @@ impl Run {
             asked: true,
         };
         let Some(backup) = self.config.backup.take() else {
-            self.emit(limit(false));
+            // Once is enough, also when more steps of a script ask it.
+            if !self.model_gone {
+                self.emit(limit(false));
+            }
+            self.model_gone = true;
             return Err(End::Failed(format!("{name}'s limit is reached.")));
         };
         self.used_up = Some(name);
         self.config.planner = backup.planner;
-        self.planner = Planner::new(&self.config.planner, prompt::system(self.config.mode))
-            .map_err(|PlanError(why)| End::Failed(self.names_both(why)))?;
+        self.planner = Planner::new(
+            &self.config.planner,
+            prompt::system(self.config.mode, self.in_script, self.config.words_first),
+        )
+        .map_err(|PlanError(why)| End::Failed(self.names_both(why)))?;
         self.emit(limit(true));
         self.folder.goes_on_with(&self.config.planner, false);
         self.history.passed_on(&backup.before, self.planner.sees());
@@ -911,13 +1176,35 @@ impl Run {
             self.emit(ActEvent::Pointed { word, label });
         }
         let notes = std::mem::take(&mut self.notes);
+        // The same question can be on its way since the pause before the end
+        // of the task. Its answer goes by the numbers of the look it had.
+        let asked = self.asked_ahead.take().filter(|asked| {
+            self.turns == 0
+                && since.is_none()
+                && notes.is_empty()
+                && asked.is_for(&self.task, &self.config.before)
+                && !look.differs(&asked.look)
+                // The model is told it, and nothing on the page has to show it.
+                && look.url == asked.look.url
+        });
+        let (asked, kept) = asked.map(|a| (a.reply, a.look)).unzip();
+        let look = kept.as_ref().unwrap_or(look);
         let messages = self.history.add(look, since, &notes);
         if let Some(event) = self.ahead.take() {
             self.emit(event);
         }
         self.emit(ActEvent::Thinking);
         self.turns += 1;
-        let mut reply = self.planner.ask(messages);
+        let mut reply = match asked {
+            Some(reply) => reply,
+            None => self.planner.ask(messages),
+        };
+        self.first_window
+            .get_or_insert((look.window.pid, look.window.id));
+        // While they still speak, the rest can take it back.
+        if self.config.full_auto && !self.control.is_talking() && orders::may_order(&self.words()) {
+            self.read_orders();
+        }
         self.all_worked = true;
         self.planner.warm_next();
         self.roll().await;
@@ -927,11 +1214,23 @@ impl Run {
         let mut lines: VecDeque<Result<Command, ParseError>> = VecDeque::new();
         let mut over = false;
         let mut problem = None;
+        // All of it so far, and how much of that waits: it can turn out to be
+        // the last answer again, word for word.
+        let mut all: Vec<Command> = Vec::new();
+        let unsure = self.unsure.take();
+        let mut waits = unsure.as_ref().map(|_| 0);
         // What this answer already did: later lines were written before it.
         let mut acted = false;
         let mut shown = Vec::new();
-        // The window is another one now. Only "done" can still be meant.
+        // The window is another one now. Only "done" can still be meant, and
+        // what goes by its name.
+        let mut moved = false;
         let mut only_done = false;
+        // It was another one at some point of this answer: the numbers and
+        // pixels in it are over for good.
+        let mut left = false;
+        // The window as it was looked at since, for a control by its name.
+        let mut newer: Option<Look> = None;
         // Guide: what it told the person, for an answer that points at nothing.
         let mut told = None;
         // The answer ended the part, or the person said something.
@@ -982,7 +1281,39 @@ impl Run {
                 self.turn.first_token_ms = Some(first);
                 self.times.first_token.push(first);
             }
-            let Some(line) = lines.pop_front() else { break };
+            let line = lines.pop_front();
+            if let (Some(n), Some((last, told))) = (waits, &unsure) {
+                let same = |c: &Command| last.get(n).is_some_and(|l| alike(l, c));
+                match line {
+                    Some(Ok(command)) if same(&command) => {
+                        all.push(command);
+                        waits = Some(n + 1);
+                        if n + 1 < last.len() {
+                            continue;
+                        }
+                        // It looked at the window twice since, and still says so.
+                        if let (true, Some(done @ Command::Done { .. })) = (told, all.last()) {
+                            let done = done.clone();
+                            end = self.command(&done, look, false, &mut shown).await.err();
+                        } else {
+                            self.notes.push("You gave the same answer again. Its commands were carried out the first time, so they were not done again. If the window shows that the task is done, answer done alone. If something is really to be done once more, answer with that alone.".into());
+                            self.unsure = Some((std::mem::take(&mut all), true));
+                        }
+                        break;
+                    }
+                    line => {
+                        waits = None;
+                        if let Some(line) = line {
+                            lines.push_front(line);
+                        }
+                        for command in all.drain(..).rev() {
+                            lines.push_front(Ok(command));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some(line) = line else { break };
             match line {
                 Err(bad) => {
                     self.notes.push(format!(
@@ -994,9 +1325,31 @@ impl Run {
                     break;
                 }
                 Ok(command) => {
-                    if only_done && !matches!(command, Command::Done { .. }) {
+                    all.push(command.clone());
+                    let placed = command.by_place();
+                    if placed && left {
                         break;
                     }
+                    let command = match command {
+                        Command::Named { name, text } if self.config.mode != Mode::Guide => {
+                            let now = newer.as_ref().unwrap_or(look);
+                            let now = (!acted).then_some(now);
+                            match self.by_name(&name, text, now).await? {
+                                Some((command, seen)) => {
+                                    newer = seen.or(newer);
+                                    (moved, only_done) = (false, false);
+                                    command
+                                }
+                                None => break,
+                            }
+                        }
+                        Command::Done { .. } if only_done => command,
+                        c if moved && !matches!(c, Command::Say { .. } | Command::Wait { .. }) => {
+                            break
+                        }
+                        command => command,
+                    };
+                    let look = newer.as_ref().filter(|_| !placed).unwrap_or(look);
                     acted |= command.acts();
                     match &command {
                         Command::Say { text } => told = Some(text.clone()),
@@ -1007,14 +1360,17 @@ impl Run {
                     let landed = self.landed;
                     match self.command(&command, look, acted, &mut shown).await {
                         Ok(Flow::Next) => {}
-                        Ok(Flow::LookAgain)
-                            if self.all_worked
-                                && self.landed > landed
-                                && self.last.as_ref().is_some_and(|l| l.ends) =>
-                        {
-                            only_done = true;
+                        Ok(Flow::LookAgain) if self.landed > landed => {
+                            (moved, left) = (true, true);
+                            only_done =
+                                self.all_worked && self.last.as_ref().is_some_and(|l| l.ends);
                         }
-                        Ok(Flow::LookAgain) => break,
+                        Ok(Flow::LookAgain | Flow::Stop) => {
+                            if matches!(command, Command::Done { .. }) {
+                                self.unsure = Some((std::mem::take(&mut all), false));
+                            }
+                            break;
+                        }
                         Err(why) => {
                             end = Some(why);
                             break;
@@ -1027,10 +1383,23 @@ impl Run {
             self.times.think.push(all);
             self.turn.think_ms = Some(all);
         }
+        (self.turn.served_by, self.turn.answer_id) = reply.served();
         let short = reply.short();
         drop(reply);
         self.end_turn();
         self.history.answered(&text);
+        let text = text.trim().to_string();
+        // Waiting for something is said the same way each time.
+        self.circles = self.config.mode.acts()
+            && !only_waits(&text)
+            && (self.tried.iter()).any(|(l, t)| *t == text && !look.differs(l));
+        if self.circles {
+            self.notes.push("You gave this same answer before, with the window as it is now, and it led nowhere new. If the task is done, answer done. If not, do something else.".into());
+        }
+        self.tried.push_back((look.clone(), text));
+        if self.tried.len() > TRIED {
+            self.tried.pop_front();
+        }
         if let Some(end) = end {
             if matches!(end, End::Heard) {
                 self.notes.push("Your last answer was broken off where the person spoke. Look at the window for what was done of it.".into());
@@ -1062,11 +1431,49 @@ impl Run {
         })
     }
 
+    /// The control with this name, as a command with its number, and the look
+    /// it was found in. `seen`: nothing was done since that one. It can take a
+    /// moment to show up. None: there is no such control, or more than one.
+    async fn by_name(
+        &mut self,
+        name: &str,
+        text: Option<String>,
+        seen: Option<&Look>,
+    ) -> Result<Option<(Command, Option<Look>)>, End> {
+        let find = |look: &Look| match &text {
+            Some(text) => look.field(name).map(|n| Command::Type {
+                element: Some(n),
+                text: text.clone(),
+            }),
+            None => look.named(name).map(|element| Command::Press { element }),
+        };
+        if let Some(command) = seen.and_then(find) {
+            return Ok(Some((command, None)));
+        }
+        let until = Instant::now() + SHOWS_UP;
+        loop {
+            let look = self.look_to_plan().await?;
+            if let Some(command) = find(&look) {
+                return Ok(Some((command, Some(look))));
+            }
+            if seen.is_some() || Instant::now() >= until || self.control.is_corrected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.notes.push(format!(
+            "There was no one control called {}, so that command and everything after it was not done.",
+            quote(&one_line(name, 80))
+        ));
+        Ok(None)
+    }
+
     /// The turn's own timings, on a line without words: readers that do not
     /// know them skip it.
     fn end_turn(&mut self) {
         let turn = std::mem::take(&mut self.turn);
-        if turn.first_token_ms.is_some() {
+        // One that only thought was charged for too.
+        if turn.first_token_ms.is_some() || turn.answer_id.is_some() {
             let mut line = self.line("note", None, None, Verdict::Note);
             line.timing = Some(turn);
             self.folder.step(&line, None);
@@ -1086,6 +1493,16 @@ impl Run {
                 () = self.control.corrected() => Err(End::Heard),
                 () = tokio::time::sleep(Duration::from_millis(u64::from(*ms))) => Ok(Flow::Next),
             },
+            Command::Picture => {
+                if self.history.with_pictures() {
+                    return Ok(Flow::Stop);
+                }
+                self.notes.push(
+                    "picture: you get one with every window that changed, or this one has none."
+                        .into(),
+                );
+                Ok(Flow::Next)
+            }
             Command::Say { text } => {
                 let text = one_line(text, 500);
                 let mut line = self.line("note", None, None, Verdict::Note);
@@ -1114,6 +1531,7 @@ impl Run {
             Command::Ask { question } => {
                 Err(End::Finished(Outcome::Question, one_line(question, 1000)))
             }
+            Command::Pass { .. } | Command::Fail { .. } => self.judge_answer(command, look, acted),
             Command::Step { n } => {
                 let (of, _) = self.guide;
                 if *n <= of {
@@ -1129,6 +1547,13 @@ impl Run {
                     self.notes.push(format!("{}: only in a guide.", c.verb()));
                     Ok(Flow::Next)
                 }
+            }
+            c if self.judging => {
+                self.notes.push(format!(
+                    "{}: only look now, and answer pass or fail.",
+                    c.verb()
+                ));
+                Ok(Flow::LookAgain)
             }
             c => {
                 let flow = self.act(c, look).await?;
@@ -1198,7 +1623,9 @@ impl Run {
                 let changed = self.last.as_ref().is_none_or(|l| l.changed);
                 // A link or a tab is there to show something else. What a
                 // button's window shows then can be an error or a question.
-                let done = self.all_worked || (changed && pick::leads_on(look, mark));
+                // In a script what comes next looks at that.
+                let leads = self.in_script || pick::leads_on(look, mark);
+                let done = self.all_worked || (changed && leads);
                 if !done {
                     let saw = if changed {
                         "the window changed"
@@ -1261,7 +1688,7 @@ impl Run {
         match result {
             Ok(said) => {
                 self.landed += 1;
-                self.taken.cannot(Unsaveable::Other);
+                self.taken.cannot(Unsaveable::Dial);
                 open.step.verdict = Verdict::Confirmed;
                 open.step.ok = true;
                 self.close(open, StepStatus::Done, None);
@@ -1332,6 +1759,11 @@ impl Run {
         if self.control.is_corrected() {
             return Err(End::Heard);
         }
+        // A field for a password hides it, and only `fill` types into one.
+        if let Command::Type { text, .. } = command {
+            let typed = self.filling.is_none() && self.made_up.iter().any(|s| text.contains(s));
+            self.typed_openly |= typed;
+        }
         // The mode comes first, whatever else is true about the action.
         if self.config.mode == Mode::Guide {
             let e = command.element().and_then(|n| planned.find(n));
@@ -1367,16 +1799,33 @@ impl Run {
         let start = Instant::now();
         let (action, target) = aim.action(command);
         let decision = safety::enforce_mode(self.config.mode, &action);
-        let mut class = self.judge(&action, &target);
+        if let Err(why) = self.may_fill(&aim.look, aim.element.as_ref()) {
+            let open = self.begin_step(command, Some(&target), None);
+            return Ok(self.failed(command, open, why));
+        }
+        // The person saved this login, or wrote it into their script, for the
+        // very place that `may_fill` just checked.
+        let mut class = match &self.filling {
+            Some(_) => safety::nothing_to_ask(),
+            None => self.judge(&action, &target),
+        };
         let writes = safety::writes(&action, &target);
         if self.waits_for_the_end(&class, writes).await? {
             // The window can be another one by now.
             return Box::pin(self.act(command, planned)).await;
         }
-        if self.goes_ahead(&class, &action, &target, &aim.look, aim.element.as_ref()) {
-            class.risk = Risk::None;
+        let judged = start.elapsed();
+        match self
+            .goes_ahead(&class, &action, &target, &aim.look, aim.element.as_ref())
+            .await?
+        {
+            Goes::Ahead => class.risk = Risk::None,
+            Goes::Asks => {}
+            // Another window, or another chat in it, can be there by now.
+            Goes::LookAgain => return Box::pin(self.act(command, planned)).await,
         }
-        self.times.gate.push(start.elapsed().as_micros() as u64);
+        // Without the wait for the model that reads the task's words.
+        self.times.gate.push(judged.as_micros() as u64);
 
         let mut open = self.begin_step(command, Some(&target), class.kind);
         open.bounds = aim.bounds;
@@ -1432,7 +1881,7 @@ impl Run {
         self.actions += 1;
         self.running(open);
         let start = Instant::now();
-        let replaces = replaces(command, aim.element.as_ref(), &target);
+        let replaces = self.filling.is_some() || replaces(command, aim.element.as_ref(), &target);
         // A page's search box gives the focus to its results, and the driver
         // looks for it for two seconds before it says so.
         let shy = matches!((&aim.element, command), (Some(e), Command::Type { .. })
@@ -1487,7 +1936,7 @@ impl Run {
                     self.taken.cannot(Unsaveable::Other);
                 }
                 let open = self.running_step();
-                let why = driver_says(&code, &message);
+                let why = driver_says(&code, &self.without_secrets(&message));
                 return Ok(self.failed(command, open, why));
             }
         };
@@ -1531,17 +1980,32 @@ impl Run {
             self.cursor = self.desk.cursor().await;
         }
         let confirmed = closed || data["effect"].as_str() == Some("confirmed");
-        let typed = if confirmed {
+        // A password field does not say what it holds.
+        let typed = if confirmed || self.filling.is_some() {
             None
         } else {
             self.text_is_there(command, &aim, replaces || over).await?
         };
+        // Any other key can change the line, or bring up an old one.
+        self.command = match command {
+            Command::Type { text, .. } if safety::is_terminal(&target) => {
+                let before = self.command.take().map(|(_, before)| before);
+                let line = before.unwrap_or_default() + text;
+                Some((aim.look.window.id, line))
+            }
+            _ => None,
+        };
         let mut open = self.running_step();
         self.landed += 1;
         let (e, over) = (aim.element.as_ref(), self.desk.is_over());
-        let keep = self.config.keep_text;
-        self.taken
-            .did(command, &aim.look, e, over, open.step.risk, keep);
+        // What stands in the script is kept with it anyway.
+        let in_script = matches!(command, Command::Type { text, .. }
+            if self.in_script && self.said.iter().any(|s| s.contains(text.as_str())));
+        let keep = self.config.keep_text || in_script;
+        if self.filling.is_none() {
+            self.taken
+                .did(command, &aim.look, e, over, open.step.risk, keep);
+        }
         open.step.ok = true;
         open.step.verdict = match data["effect"].as_str() {
             _ if confirmed || typed == Some(true) => Verdict::Confirmed,
@@ -1569,7 +2033,9 @@ impl Run {
             ));
         }
         // The rest was written for the window as it was.
-        Ok(if moved || typed == Some(false) {
+        Ok(if typed == Some(false) {
+            Flow::Stop
+        } else if moved {
             Flow::LookAgain
         } else {
             Flow::Next
@@ -1807,7 +2273,7 @@ impl Run {
         if replaces {
             calls = self.desk.calls(&all, token, look);
         }
-        calls.extend(self.desk.calls(command, token, look));
+        calls.extend(self.desk.calls(&self.real(command), token, look));
         calls
     }
 
@@ -1955,21 +2421,22 @@ impl Run {
 
     fn judge(&self, action: &Action, target: &Target) -> Classification {
         let class = safety::classify(action, Some(target));
-        let more = (self.config.auto && class.risk == Risk::None)
-            .then(|| safety::asks_too(action, target));
-        more.flatten().map_or(class, safety::confirm)
+        if !self.config.auto {
+            return class;
+        }
+        safety::judge_more(class, action, target)
     }
 
-    fn goes_ahead(
-        &self,
+    async fn goes_ahead(
+        &mut self,
         class: &Classification,
         action: &Action,
         target: &Target,
         look: &Look,
         element: Option<&Element>,
-    ) -> bool {
+    ) -> Result<Goes, End> {
         if !self.config.auto || class.risk != Risk::Confirm {
-            return false;
+            return Ok(Goes::Asks);
         }
         let buttons = look.elements.iter();
         let around = safety::Around {
@@ -1985,8 +2452,145 @@ impl Run {
                 .map(String::as_str)
                 .collect(),
             small: element.is_none_or(|e| look.frame(e).is_none_or(|f| f.w < ICON || f.h < ICON)),
+            drafted: look.elements.iter().any(|e| {
+                safety::takes_text(Some(&e.role))
+                    && e.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    && !safety::is_search_box(&look.target(Some(e)))
+            }),
         };
-        safety::goes_ahead(class, action, target, &around)
+        if !self.config.full_auto {
+            return Ok(match safety::goes_ahead(class, action, target, &around) {
+                true => Goes::Ahead,
+                false => Goes::Asks,
+            });
+        }
+        // Return runs what the run typed there. What else stands at the
+        // prompt nobody can tell from what was run before.
+        // Something half typed can stand at a terminal's prompt already, and
+        // Return runs that too.
+        let input = element.and_then(Look::at_prompt);
+        let typed = match action {
+            Action::Type { text } => {
+                let runs = text.contains(['\n', '\r']);
+                (!runs || input == Some("")).then(|| text.clone())
+            }
+            Action::Key { keys } if keys == "enter" => {
+                let (window, command) = self.command.clone().unzip();
+                command.filter(|c| window == Some(look.window.id) && input == Some(c.as_str()))
+            }
+            _ => None,
+        };
+        let typed = typed.as_deref();
+        match safety::weighs(class, action, target, &around) {
+            None => Ok(Goes::Ahead),
+            Some(weight) => self.is_ordered(weight, target, look, element, typed).await,
+        }
+    }
+
+    /// Do the person's own words order this step, or did they name the site
+    /// it happens on as one for tests?
+    async fn is_ordered(
+        &mut self,
+        weight: Weight,
+        target: &Target,
+        look: &Look,
+        element: Option<&Element>,
+        typed: Option<&str>,
+    ) -> Result<Goes, End> {
+        // A saved task is a file, and no file says yes.
+        if weight == Weight::Always || self.repeated {
+            return Ok(Goes::Asks);
+        }
+        // An extension or a permission is the browser's, not the site's.
+        let of_the_site = matches!(
+            weight,
+            Weight::Pay | Weight::Delete | Weight::Send | Weight::Cancel | Weight::Refund
+        );
+        if of_the_site && orders::on_a_test_site(look.url.as_deref(), &self.tests) {
+            // On their own computer nobody else is reached, whoever wrote the
+            // file.
+            if !self.config.saved_script || orders::is_here(look.url.as_deref()) {
+                return Ok(Goes::Ahead);
+            }
+        }
+        if self.config.saved_script {
+            return Ok(Goes::Asks);
+        }
+        self.read_orders();
+        let words = self.words();
+        if let Some((_, Reading::Asked(asked))) = &mut self.orders {
+            let read = tokio::select! {
+                biased;
+                () = self.control.corrected() => return Err(End::Heard),
+                read = &mut asked.0 => read.ok().flatten(),
+            };
+            self.orders = Some((words, Reading::Read(read.unwrap_or_default())));
+            return Ok(Goes::LookAgain);
+        }
+        let Some((words, Reading::Read(orders))) = &mut self.orders else {
+            return Ok(Goes::Asks);
+        };
+        if of_the_site && orders.on_a_test_site(look.url.as_deref()) {
+            return Ok(Goes::Ahead);
+        }
+        let (mut here, mut to) = (Vec::new(), Vec::new());
+        let mut boxes = Vec::new();
+        for e in &look.elements {
+            let t = look.target(Some(e));
+            let words = std::iter::once(&e.name).chain(&e.value).chain(&e.alt);
+            if safety::is_for_recipients(&t) {
+                to.extend(e.value.as_deref());
+            } else if weight == Weight::Send {
+                // Who it goes to, and not what is written to them: a message
+                // to Marcus can begin with "Hi Priya".
+                let names = std::iter::once(&e.name).chain(&e.alt).map(String::as_str);
+                let names: Vec<&str> = names.filter(|n| safety::names_a_chat(n)).collect();
+                if takes_text(&e.role) && !names.is_empty() {
+                    boxes.push((e, names));
+                }
+            } else if e.selected || e.focused {
+                here.extend(words.map(String::as_str));
+            }
+        }
+        // A second chat can be open beside it. Return in a box is for that
+        // one, and whose a button is nobody knows.
+        let own = boxes
+            .iter()
+            .find(|(e, _)| element.is_some_and(|it| it.mark == e.mark));
+        match (own, boxes.as_slice()) {
+            (Some((_, names)), _) | (None, [(_, names)]) => here.extend(names),
+            (None, []) => {}
+            (None, _) => return Ok(Goes::Asks),
+        }
+        let scene = orders::Scene {
+            target,
+            here,
+            to,
+            typed,
+            words: look.words().collect(),
+            first_window: self
+                .first_window
+                .is_none_or(|w| w == (look.window.pid, look.window.id)),
+        };
+        Ok(match orders.cover(weight, &scene, words) {
+            true => Goes::Ahead,
+            false => Goes::Asks,
+        })
+    }
+
+    /// Asks what the words order, unless that is known. It takes as long as an
+    /// answer of the model, so it begins with the run.
+    fn read_orders(&mut self) {
+        let words = self.words();
+        if self.orders.as_ref().is_some_and(|(of, _)| *of == words) {
+            return;
+        }
+        let planner = self.config.reader.as_ref().unwrap_or(&self.config.planner);
+        let planner = planner.clone();
+        let before: Vec<String> = self.config.before.iter().map(|b| b.task.clone()).collect();
+        let task = words.clone();
+        let asked = tokio::spawn(async move { orders::read(&planner, &task, &before).await });
+        self.orders = Some((words, Reading::Asked(Asked(asked))));
     }
 
     /// The mode, the gate and the person, in this order.
@@ -2108,8 +2712,10 @@ impl Run {
             let taught = teach::used(&said, &self.config.taught)
                 .iter()
                 .any(|t| web_address(&t.means) == address);
-            let known =
-                taught || (self.config.auto && harmless_address(address.as_deref(), seen, &said));
+            let known = taught
+                || (self.config.auto && harmless_address(address.as_deref(), seen, &said))
+                // Shown as it is, so nothing was put into it.
+                || (self.config.full_auto && is_shown(what, seen));
             if on_screen && !known && !said.to_lowercase().contains(&host) {
                 class = Classification {
                     risk: Risk::Confirm,
@@ -2138,6 +2744,9 @@ impl Run {
         if apps.is_none() && address.is_none() {
             let why = "Only apps and web addresses can be opened.";
             return Ok(self.failed(command, open, why));
+        }
+        if class.risk == Risk::Confirm && self.opens_alone(&class, what, seen).await? {
+            class.risk = Risk::None;
         }
         if class.risk == Risk::Confirm {
             if let Err(why) = self.ask(command, &target, &class, &mut open).await? {
@@ -2204,6 +2813,40 @@ impl Run {
         self.close(open, StepStatus::Done, None);
         self.film();
         Ok(Flow::LookAgain)
+    }
+
+    /// Auto: a program or an installer is opened when the words order it, and
+    /// a page of the system's settings changes nothing yet.
+    async fn opens_alone(
+        &mut self,
+        class: &Classification,
+        what: &str,
+        seen: &Look,
+    ) -> Result<bool, End> {
+        if !self.config.full_auto {
+            return Ok(false);
+        }
+        let weight = match class.kind {
+            Some(RiskKind::System) => return Ok(true),
+            Some(RiskKind::Install) => Weight::Install,
+            Some(RiskKind::Run) => Weight::Run,
+            _ => return Ok(false),
+        };
+        let target = Target {
+            name: Some(what.to_string()),
+            ..Target::default()
+        };
+        loop {
+            match self
+                .is_ordered(weight, &target, seen, None, Some(what))
+                .await?
+            {
+                Goes::Ahead => return Ok(true),
+                Goes::Asks => return Ok(false),
+                // What is opened does not hang on the window.
+                Goes::LookAgain => {}
+            }
+        }
     }
 
     /// One driver call. It runs on its own, so that a stop can still wait a
@@ -2723,16 +3366,23 @@ impl Run {
                 shape: Shape::Clear,
             });
         }
-        // One that needed no model has nothing to gain.
-        if matches!(end, End::Finished(Outcome::Done, _))
-            && self.config.mode.acts()
-            && self.turns > 0
-        {
-            let (draft, why) = match self.taken.draft(&self.words()) {
-                Ok(draft) => (Some(draft), None),
-                Err(why) => (None, Some(why)),
+        // One that is a saved task already is not offered again.
+        if self.config.mode.acts() && !self.repeated {
+            let draft = match end {
+                // Also one that failed is worth running again.
+                End::Finished(..) if self.scripted.is_some() => {
+                    self.scripted.take().map(|script| Ok(Draft::of(script)))
+                }
+                End::Finished(Outcome::Done, _) => Some(self.taken.draft(&self.words())),
+                End::Finished(Outcome::Question | Outcome::Limit, _) => {
+                    Some(Err(Unsaveable::Unfinished))
+                }
+                // The person stopped it, or it says what broke.
+                _ => None,
             };
-            self.emit(ActEvent::Repeatable { draft, why });
+            if let Some(draft) = draft {
+                self.emit(ActEvent::repeatable(draft));
+            }
         }
         let recording = self.recording.take().filter(|_| self.filming);
         let scope = recording.as_ref().map(|r| r.scope);
@@ -2746,6 +3396,13 @@ impl Run {
             Some(recording) => recording.finish(&self.desk).await,
             None => None,
         };
+        // A password was to be seen, so nobody keeps a video of it.
+        let video = video.filter(|video| {
+            if self.desk.showed {
+                let _ = std::fs::remove_file(video);
+            }
+            !self.desk.showed
+        });
         self.desk.client.kill();
         let t = &self.times;
         // 0: it was before the last word, while the person still talked.
@@ -2773,7 +3430,9 @@ impl Run {
                     run_dir: Some(run_dir),
                 });
             }
-            End::Stopped | End::Heard => (Outcome::Stopped, "Stopped.".to_string()),
+            End::Stopped | End::Heard | End::Judged(_) => {
+                (Outcome::Stopped, "Stopped.".to_string())
+            }
             End::Finished(outcome, summary) => (outcome, summary),
         };
         let status = if outcome == Outcome::Done {
@@ -2998,6 +3657,25 @@ const WEB_ENDINGS: &[&str] = &[
 /// An address that nobody could learn anything from: a page of a known site,
 /// or one of the site that is open, named in the person's own words. Not one
 /// that is only shown: a page can offer a link for every answer it wants.
+/// Is this whole address written in the window?
+fn is_shown(address: &str, seen: &Look) -> bool {
+    let bare = |s: &str| {
+        let s = s.trim().trim_end_matches('/');
+        let s = s.strip_prefix("https://").or(s.strip_prefix("http://"));
+        s.map(|s| s.trim_start_matches("www.").to_lowercase())
+    };
+    let address = address.trim();
+    let whole = bare(address).unwrap_or_else(|| address.trim_end_matches('/').to_lowercase());
+    // A long one can carry anything, also when a page wrote it.
+    !whole.contains('?')
+        && !whole.contains('#')
+        && seen
+            .words()
+            .flat_map(str::split_whitespace)
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/'))
+            .any(|w| bare(w).unwrap_or_else(|| w.trim_end_matches('/').to_lowercase()) == whole)
+}
+
 fn harmless_address(address: Option<&str>, seen: &Look, task: &str) -> bool {
     address.is_some_and(|address| {
         crate::sites::is_front_or_search(address)
@@ -3041,14 +3719,17 @@ fn label(command: &Command, target: Option<&Target>, secret: bool) -> String {
         None => verb.to_string(),
     };
     match command {
-        Command::Press { .. } => at("Press"),
+        Command::Press { .. } | Command::Named { text: None, .. } => at("Press"),
         Command::Click { button, count, .. } => match (button, count) {
             (Button::Right, _) => at("Right-click"),
             (Button::Middle, _) => at("Middle-click"),
             (_, 2) => at("Double-click"),
             _ => at("Click"),
         },
-        Command::Type { text, .. } => {
+        Command::Type { text, .. }
+        | Command::Named {
+            text: Some(text), ..
+        } => {
             let what = if secret || safety::looks_like_secret(text) {
                 format!("{} characters", text.chars().count())
             } else {

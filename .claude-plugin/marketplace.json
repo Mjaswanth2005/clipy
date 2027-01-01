@@ -9,7 +9,7 @@
     {
       "name": "clipy",
       "source": "./plugins/clipy",
-      "description": "Let Claude read your Clipy screen recordings: paste a link and ask, or connect your account to search every recording. Works in Claude chat, Cowork and Claude Code.",
+      "description": "Clipy is an AI screen recorder. This plugin lets Claude read your recordings: paste a link and ask, or connect your account to search every recording. Works in Claude chat, Cowork and Claude Code.",
       "category": "productivity",
       "tags": [
         "screen-recording",

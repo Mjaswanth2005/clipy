@@ -46,6 +46,10 @@ pub enum Command {
     },
     /// `type #N "text"` and `type "text"`
     Type { element: Option<u32>, text: String },
+    /// `press "Name"` and `type in "Name" "text"`: a control that was not
+    /// there when the planner looked. The run looks for it when it gets there,
+    /// and it becomes one of the two above.
+    Named { name: String, text: Option<String> },
     /// `key KEY[+KEY]`, modifiers first, names normalized.
     Key { keys: Vec<String> },
     /// `scroll X Y DX DY`. `at` is None only for instant commands: the middle
@@ -61,12 +65,19 @@ pub enum Command {
     Open { what: String },
     /// `wait MS`
     Wait { ms: u32 },
+    /// `picture`: the window's picture too, from now on.
+    Picture,
     /// `say "text"`
     Say { text: String },
     /// `done "summary"`
     Done { summary: String },
     /// `ask "question"`
     Ask { question: String },
+    /// `pass "words"`: a test script's step is as expected, and these words in
+    /// the window show it.
+    Pass { words: String },
+    /// `fail "why"`
+    Fail { why: String },
     /// `point #N ["label"]` and `point X Y ["label"]`
     Point { place: Place, label: Option<String> },
     /// `circle X Y R`
@@ -86,16 +97,20 @@ impl Command {
     pub fn verb(&self) -> &'static str {
         match self {
             Command::Press { .. } => "press",
+            Command::Named { text: None, .. } => "press",
             Command::Click { .. } => "click",
-            Command::Type { .. } => "type",
+            Command::Type { .. } | Command::Named { .. } => "type",
             Command::Key { .. } => "key",
             Command::Scroll { .. } => "scroll",
             Command::Drag { .. } => "drag",
             Command::Open { .. } => "open",
             Command::Wait { .. } => "wait",
+            Command::Picture => "picture",
             Command::Say { .. } => "say",
             Command::Done { .. } => "done",
             Command::Ask { .. } => "ask",
+            Command::Pass { .. } => "pass",
+            Command::Fail { .. } => "fail",
             Command::Point { .. } => "point",
             Command::Circle { .. } => "circle",
             Command::Arrow { .. } => "arrow",
@@ -111,9 +126,12 @@ impl Command {
         !matches!(
             self,
             Command::Wait { .. }
+                | Command::Picture
                 | Command::Say { .. }
                 | Command::Done { .. }
                 | Command::Ask { .. }
+                | Command::Pass { .. }
+                | Command::Fail { .. }
                 | Command::Point { .. }
                 | Command::Circle { .. }
                 | Command::Arrow { .. }
@@ -133,6 +151,16 @@ impl Command {
                 | Command::Highlight { .. }
                 | Command::Clear
         )
+    }
+
+    /// It says where by a number or by pixels, which only hold for the look
+    /// that the planner was shown.
+    pub fn by_place(&self) -> bool {
+        self.element().is_some()
+            || matches!(
+                self,
+                Command::Click { .. } | Command::Drag { .. } | Command::Scroll { at: Some(_), .. }
+            )
     }
 
     /// The window tree row it names.
@@ -198,6 +226,11 @@ impl fmt::Display for Command {
                 element: Some(n),
                 text,
             } => write!(f, "type #{n} {}", quote(text)),
+            Command::Named { name, text: None } => write!(f, "press {}", quote(name)),
+            Command::Named {
+                name,
+                text: Some(text),
+            } => write!(f, "type in {} {}", quote(name), quote(text)),
             Command::Key { keys } => write!(f, "key {}", keys.join("+")),
             Command::Scroll { at, dx, dy } => {
                 let (x, y) = at.unwrap_or((0, 0));
@@ -206,8 +239,11 @@ impl fmt::Display for Command {
             Command::Drag { x1, y1, x2, y2 } => write!(f, "drag {x1} {y1} {x2} {y2}"),
             Command::Open { what } => write!(f, "open {}", quote(what)),
             Command::Wait { ms } => write!(f, "wait {ms}"),
+            Command::Picture => f.write_str("picture"),
             Command::Say { text } => write!(f, "say {}", quote(text)),
             Command::Done { summary } => write!(f, "done {}", quote(summary)),
+            Command::Pass { words } => write!(f, "pass {}", quote(words)),
+            Command::Fail { why } => write!(f, "fail {}", quote(why)),
             Command::Ask { question } => write!(f, "ask {}", quote(question)),
             Command::Point {
                 place: Place::Element(n),

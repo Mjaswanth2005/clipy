@@ -3,11 +3,12 @@
 //! drawing, a sum typed into a calculator, the volume. Words on the screen can
 //! only make an action need more.
 //!
-//! Never here: refusals, sending, signing in, money, deleting, installing,
-//! permissions, commands, and secrets. Sending was tried, for when the task
-//! orders it. No reading of a sentence told "reply to Ada" from "reply to Ada,
-//! no, leave that" well enough, so it is one question, which also shows where
-//! the message goes.
+//! Two rules, and the person chooses in Settings. [`goes_ahead`] is the careful
+//! one: never refusals, sending, signing in, money, deleting, installing,
+//! permissions, commands, and secrets. [`weighs`] is Auto: it goes ahead with
+//! all but what costs money, is gone for good or is seen by others, and what
+//! changes the computer. Those run only when the person's own words order them
+//! (`orders.rs`), or on a test site they named.
 
 use super::*;
 
@@ -17,6 +18,28 @@ pub(crate) struct Around<'a> {
     pub buttons: Vec<&'a str>,
     /// The target is as small as a button, or nobody knows how large it is.
     pub small: bool,
+    /// Something is written in a field, so a button can hand it in.
+    pub drafted: bool,
+}
+
+/// What a step does that a run in Auto still needs the person's words for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Weight {
+    Pay,
+    /// For good. What lies in the bin after it can be taken out again.
+    Delete,
+    /// Others get to see it.
+    Send,
+    Install,
+    /// A setting of the computer, a permission, access for someone.
+    Change,
+    Run,
+    /// An order, a booking or a plan is over after it.
+    Cancel,
+    /// Money or goods go back.
+    Refund,
+    /// No words are enough. It is asked each time.
+    Always,
 }
 
 patterns_only! {
@@ -36,8 +59,29 @@ patterns_only! {
     // It costs, by names too common for the shared rules. In a longer name
     // these are mostly something else: "Order by date", "Book club".
     BUYS = r"^(?:order|reserve|book|sell|swap|trade|rent|hire|bet)(?: (?:it|this|now|today|here|table|room|seats?|tickets?))?$|^(?:order|reserve|book|buy|sell|swap|trade|rent|hire|bet|pay|unlock|place bet)(?-u:\b).*[0-9]|^(?:place bet|get pro|get premium|start (?:my )?(?:free )?trial|submit order|(?:confirm|complete) (?:order|reservation))$";
-    LEAVES = r"(?:log|sign) ?(?:out|off)|unsubscribe|deactivate|cancel";
+    LEAVES = r"(?:log|sign) ?(?:out|off)|unsubscribe|deactivate|cancel|refund";
     // Apps where Return runs what was typed.
+    // Press these and something opens where it is written first. With nothing
+    // written yet they send nothing.
+    OPENS_A_DRAFT = r"^(?:reply|reply all|forward|share|comment|invite|add (?:a )?comment)(?:\.{3}|…)?$";
+    // They hand in a form, and say nothing of others.
+    HANDS_IN = r"^(?:submit|confirm|enviar|soumettre|absenden|einreichen|提交|提出|सबमिट)$";
+    // Not a payment yet: the page where it is made, and a newsletter.
+    TO_THE_TILL = r"^(?:(?:go|proceed|continue) to )?check ?out$|^payments?(?: (?:methods?|history|settings|options|details))?$|^subscribe$";
+    // The bin gives it back.
+    TO_THE_BIN = r"^(?:move )?(?:to )?(?:trash|the bin|bin|recycle bin)$|^move .*to (?:the )?(?:trash|bin|recycle bin)$|^unsubscribe$";
+    ENDS_FOR_GOOD = r"(?-u:\b)(?:format|partition|factory reset|force quit|end task)(?-u:\b)";
+    AGREES = r"^(?:accept|agree|i agree|i accept)(?-u:\b)|^(?:allow|accept) all(?: cookies)?$|^(?:log|sign) ?out(?-u:\b)";
+    COOKIES = r"(?-u:\b)cookies?(?-u:\b)|कुकी|クッキー";
+    PUBLISHES = r"(?-u:\b)(?:publish|post|send|share|tweet|reply|invite|broadcast)(?-u:\b)[^.?!]*\?|(?-u:\b)(?:will|going to) (?:be (?:published|posted|sent|shared|public|visible)|publish|post|send|share|see|notify)(?-u:\b)|(?-u:\b)visible to (?:everyone|anyone|others|all)(?-u:\b)|(?:भेजें|发送|发布|送信|公開|enviar|publicar)[^.?!？]*[?？]";
+    PROMPTS = r"^(?:send|submit)(?: (?:the )?(?:prompt|message|query|question|request))?(?: now)?$|^ask(?-u:\b)|^(?:enviar|envoyer|senden|भेजें|发送|送信)(?-u:\b)?";
+    GRANTS = r"(?-u:\b)(?:grant(?:s|ing)?|permissions?|authori[sz]e\w*|access to|wants? (?:to|your)|your (?:camera|microphone|location|contacts|calendar|screen|photos|files|clipboard|computer))(?-u:\b)|अनुमति|許可|授权|允许访问";
+    APPROVES = r"(?-u:\b)approve(?-u:\b)";
+    ANYWAY = r"(?-u:\b)anyway(?-u:\b)";
+    SECRETS = r"(?-u:\b)(?:(?:api|secret|private|access|recovery|backup|seed|security|verification|one[- ]time|2fa|cvv|cvc|card|social)[- ]?(?:key|token|code|phrase|number|security number)|cvv|cvc|credentials?|passphrase|passcode)(?-u:\b)";
+    // Where the one who answers is a program.
+    ASSISTANTS = r"^(?:chatgpt|claude|gemini|copilot|perplexity|deepseek|grok|mistral|le chat)(?:\.app)?$";
+    ASSISTANT_SITES = r"^https://(?:www\.)?(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|copilot\.microsoft\.com|(?:www\.)?perplexity\.ai|chat\.deepseek\.com|grok\.com|chat\.mistral\.ai)(?:[/?#]|$)";
     LAUNCHERS = r"^(?:spotlight|raycast|alfred(?: \d+)?|launchbar|quicksilver|powertoys.*|flow launcher|wox|command palette)$";
 }
 
@@ -200,8 +244,11 @@ pub(crate) fn writes(action: &Action, t: &Target) -> bool {
     takes_text(t.role.as_deref()) && !leaves_it
 }
 
-/// What the app asks about and the shared rules do not.
-pub(crate) fn asks_too(action: &Action, t: &Target) -> Option<RiskKind> {
+/// What the app asks about and the shared rules do not, or do not say so well.
+fn asks_too(action: &Action, t: &Target) -> Option<RiskKind> {
+    if undo::undoes(action, t).is_some() {
+        return Some(RiskKind::Cancel);
+    }
     let role = norm_role(t.role.as_deref());
     let presses = match action {
         Action::Click { .. } => true,
@@ -217,6 +264,22 @@ pub(crate) fn asks_too(action: &Action, t: &Target) -> Option<RiskKind> {
     let button = role.contains("button") || role == "link";
     let buys = presses && button && t.names().iter().any(|n| BUYS.is_match(&normalize(n)));
     buys.then_some(RiskKind::Pay)
+}
+
+/// The shared rules' answer with what the app adds to it.
+pub(crate) fn judge_more(class: Classification, action: &Action, t: &Target) -> Classification {
+    let free = class.risk == Risk::None;
+    // "Pay for this?" is not what "Cancel order" does.
+    let vague = class.risk == Risk::Confirm
+        && matches!(
+            class.kind,
+            Some(RiskKind::Pay | RiskKind::Send | RiskKind::UnknownTarget)
+        );
+    match asks_too(action, t) {
+        Some(RiskKind::Cancel) if free || vague => confirm(RiskKind::Cancel),
+        Some(kind) if free => confirm(kind),
+        _ => class,
+    }
 }
 
 /// May the run do what `class` would ask about?
@@ -261,6 +324,213 @@ pub(crate) fn goes_ahead(
     }
 }
 
+/// Does pressing it, or Return on it, set something off?
+pub(super) fn presses(action: &Action) -> bool {
+    match action {
+        Action::Click { .. } | Action::Dialog { accept: true } => true,
+        Action::Key { keys } => {
+            Chord::parse(keys).is_some_and(|chord| matches!(chord.key.as_str(), "enter" | "space"))
+        }
+        _ => false,
+    }
+}
+
+/// An assistant's own app or site. The address is the browser's word, a name in
+/// a page is not.
+fn is_an_assistant(t: &Target) -> bool {
+    match t.url.as_deref() {
+        Some(url) => ASSISTANT_SITES.is_match(&url.to_lowercase()),
+        None => ASSISTANTS.is_match(&normalize(t.app_name())),
+    }
+}
+
+fn weight_of(kind: RiskKind) -> Option<Weight> {
+    match kind {
+        RiskKind::Pay => Some(Weight::Pay),
+        RiskKind::Delete => Some(Weight::Delete),
+        RiskKind::Send => Some(Weight::Send),
+        RiskKind::Install => Some(Weight::Install),
+        RiskKind::System => Some(Weight::Change),
+        _ => None,
+    }
+}
+
+/// Auto: what about this step needs the person's own words. None: it goes
+/// ahead, whatever [`classify`](super::classify) would ask.
+pub(crate) fn weighs(
+    class: &Classification,
+    action: &Action,
+    t: &Target,
+    around: &Around,
+) -> Option<Weight> {
+    let kind = class.kind.filter(|_| class.risk == Risk::Confirm)?;
+    let own = normalize(t.app_name()).starts_with("clipy");
+    if own || t.app_is(&VAULT_APPS) {
+        return Some(Weight::Always);
+    }
+    // Whatever it is typed into.
+    if matches!(action, Action::Type { text } if looks_like_secret(text)) {
+        return Some(Weight::Always);
+    }
+    if let Some(weight) = undo::undoes(action, t) {
+        return Some(weight);
+    }
+    let names: Vec<String> = t.names().into_iter().map(normalize).collect();
+    let any = |re: &Regex| names.iter().any(|n| re.is_match(n));
+    let only = |re: &Regex| {
+        // A tooltip can say more than the name.
+        let mut risky = names.iter().filter(|n| word_kind(n).is_some()).peekable();
+        risky.peek().is_some() && risky.all(|n| re.is_match(n))
+    };
+    let presses = presses(action);
+    let url = t.url.as_deref().unwrap_or("").to_lowercase();
+    let dialog = t.dialog.as_deref().unwrap_or("");
+    let at_the_till =
+        MONEY_PLACE.is_match(&url) || names.iter().any(|n| MONEY.is_match(n)) || is_money(dialog);
+    // "OK" and "Submit" do what the dialog says.
+    let asked = || {
+        let backs_out = names.first().is_some_and(|n| backs_out(n));
+        let small = normalize(dialog);
+        let publishes = PUBLISHES.is_match(&small);
+        let kind = dialog_kind(dialog).or(publishes.then_some(RiskKind::Send));
+        let kind = kind.filter(|_| presses && !backs_out)?;
+        match kind {
+            RiskKind::Pay if !at_the_till => None,
+            // "Grant access to your calendar?" "Accept" gives it.
+            // A notice about cookies speaks of consent too, and of nothing else.
+            RiskKind::System if COOKIES.is_match(&small) && !GRANTS.is_match(&small) => None,
+            // "Publish this comment?" "Submit" does. A form that only has the
+            // word "Message" on it is one like any other.
+            RiskKind::Send if publishes => Some(Weight::Send),
+            RiskKind::Pay | RiskKind::Delete | RiskKind::Install | RiskKind::System => {
+                weight_of(kind)
+            }
+            _ => None,
+        }
+    };
+    let messages = is_for_messages(t) && !is_an_assistant(t);
+    match kind {
+        RiskKind::Pay => {
+            let not_yet = only(&TO_THE_TILL) && !at_the_till;
+            if not_yet {
+                asked()
+            } else {
+                Some(Weight::Pay)
+            }
+        }
+        RiskKind::Delete => {
+            let to_the_bin = match action {
+                Action::Key { keys } => Chord::parse(keys).is_some_and(|chord| {
+                    !chord.mods.contains(&"shift")
+                        && !chord.mods.contains(&"alt")
+                        && matches!(chord.key.as_str(), "backspace" | "delete")
+                }),
+                _ => only(&TO_THE_BIN),
+            };
+            if to_the_bin && dialog.is_empty() {
+                None
+            } else {
+                Some(Weight::Delete)
+            }
+        }
+        RiskKind::Credentials => match action {
+            _ if any(&SECRETS) => Some(Weight::Always),
+            _ => asked(),
+        },
+        RiskKind::Install => Some(Weight::Install),
+        RiskKind::Send => {
+            let chord = matches!(action, Action::Key { .. });
+            let field = takes_text(t.role.as_deref());
+            let to_people = messages || names.iter().any(|n| CHAT_FIELD.is_match(n));
+            let hands_in = if field {
+                !to_people
+            } else {
+                only(&HANDS_IN) && !messages
+            };
+            let opens = !field && only(&OPENS_A_DRAFT) && !around.drafted;
+            // Ctrl+Return is how a message goes, not a form.
+            let sends = chord && field && is_send_chord(action);
+            // What an assistant is asked, nobody else sees. What it has for
+            // others ("Publish this GPT", "Share chat") is like anywhere.
+            let asks = (field || only(&PROMPTS)) && asked().is_none();
+            if is_an_assistant(t) && asks && !any(&OPENS_A_DRAFT) {
+                None
+            } else if (hands_in && !sends) || opens {
+                asked().or_else(|| at_the_till.then_some(Weight::Pay))
+            } else {
+                Some(Weight::Send)
+            }
+        }
+        RiskKind::System => {
+            if any(&ENDS_FOR_GOOD) || ENDS_FOR_GOOD.is_match(&normalize(dialog)) {
+                Some(Weight::Delete)
+            } else if any(&APPROVES) {
+                Some(Weight::Send)
+            } else if only(&AGREES) && !t.app_is(&SYSTEM_APPS) {
+                let gives = presses && GRANTS.is_match(&normalize(dialog));
+                asked().or(gives.then_some(Weight::Change))
+            } else if matches!(action, Action::Open { .. }) || goes_ahead(class, action, t, around)
+            {
+                None
+            } else {
+                Some(Weight::Change)
+            }
+        }
+        RiskKind::Close => {
+            let loses = !dialog.is_empty()
+                && (UNSAVED.is_match(&normalize(dialog))
+                    || dialog_kind(dialog).is_some_and(|k| k != kind))
+                && !names.first().is_some_and(|n| backs_out(n));
+            (loses || any(&ENDS_FOR_GOOD)).then_some(Weight::Delete)
+        }
+        RiskKind::Run => {
+            let launches = matches!(action, Action::Key { .. })
+                && LAUNCHERS.is_match(&normalize(t.app_name()));
+            let button = matches!(action, Action::Click { .. }) && !is_terminal(t);
+            if any(&ANYWAY) {
+                Some(Weight::Install)
+            } else if launches || button {
+                asked()
+            } else {
+                Some(Weight::Run)
+            }
+        }
+        RiskKind::UnknownTarget => {
+            let hands_over = matches!(action, Action::Type { text } if text.contains(['\n', '\r']));
+            if let Some(weight) = asked() {
+                Some(weight)
+            } else if presses && (MONEY_PLACE.is_match(&url) || any(&BUYS)) {
+                Some(Weight::Pay)
+            } else if messages && (hands_over || (presses && (around.small || !clicks(action)))) {
+                // An arrow without a name is how some of them send.
+                Some(Weight::Send)
+            } else {
+                None
+            }
+        }
+        _ => Some(Weight::Always),
+    }
+}
+
+fn clicks(action: &Action) -> bool {
+    matches!(action, Action::Click { .. })
+}
+
+fn is_send_chord(action: &Action) -> bool {
+    let Action::Key { keys } = action else {
+        return false;
+    };
+    Chord::parse(keys).is_some_and(|chord| {
+        let spelled = chord.spellings();
+        spelled.iter().any(|c| SEND_CHORDS.contains(&c.as_str()))
+    })
+}
+
+/// Do these words of a person have one of the words that make a control risky?
+pub(crate) fn orders_in(words: &str) -> bool {
+    word_kind(words).is_some_and(|kind| weight_of(kind).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,8 +564,81 @@ mod tests {
         let around = Around {
             buttons: buttons.to_vec(),
             small: false,
+            drafted: false,
         };
         class.risk == Risk::None || goes_ahead(&class, action, t, &around)
+    }
+
+    /// "Submit" hands in a form, and does what the dialog around it asks.
+    #[test]
+    fn a_dialog_that_asks_to_publish_is_no_form() {
+        for (name, dialog, goes) in [
+            ("Submit", "Publish this comment?", false),
+            ("OK", "Send this message to twelve people?", false),
+            ("Confirm", "Your review will be visible to everyone.", false),
+            ("Submit", "Contact us. Name. Message", true),
+            ("Submit", "", true),
+        ] {
+            let mut t = target("Safari", "Example", "push button", name);
+            t.dialog = (!dialog.is_empty()).then(|| dialog.to_string());
+            let around = Around {
+                buttons: vec![],
+                drafted: false,
+                small: false,
+            };
+            let weight = weighs(&classify(&click(), Some(&t)), &click(), &t, &around);
+            assert_eq!(weight.is_none(), goes, "{name}: {dialog}: {weight:?}");
+        }
+    }
+
+    /// A prompt goes to a program, a published one to people.
+    #[test]
+    fn an_assistant_is_asked_but_nothing_is_published_there() {
+        for (name, dialog, goes) in [
+            ("Send prompt", "", true),
+            ("Send message", "", true),
+            ("Publish", "Publish this GPT?", false),
+            ("Send", "Share this chat with everyone?", false),
+            ("Post", "", false),
+            ("Publish to GPT Store", "", false),
+            // It only opens what there is to share.
+            ("Share", "", true),
+        ] {
+            let mut t = target("Safari", "ChatGPT", "push button", name);
+            t.url = Some("https://chatgpt.com/".into());
+            t.dialog = (!dialog.is_empty()).then(|| dialog.to_string());
+            let around = Around {
+                buttons: vec![],
+                drafted: false,
+                small: false,
+            };
+            let weight = weighs(&classify(&click(), Some(&t)), &click(), &t, &around);
+            assert_eq!(weight.is_none(), goes, "{name}: {dialog}: {weight:?}");
+        }
+    }
+
+    /// "Accept" gives what the dialog around it asks for.
+    #[test]
+    fn a_permission_in_a_dialog_is_not_given_for_agreeing() {
+        for (name, dialog, goes) in [
+            ("Accept", "Grant access to your calendar?", false),
+            ("I agree", "Example wants to use your microphone", false),
+            ("Accept", "Give Example permission to see your files", false),
+            ("Accept", "Cookies: grant access to your contacts?", false),
+            ("Accept", "We use cookies to make this site better.", true),
+            ("Accept", "", true),
+        ] {
+            let mut t = target("Google Chrome", "Example", "push button", name);
+            t.dialog = (!dialog.is_empty()).then(|| dialog.to_string());
+            let class = classify(&click(), Some(&t));
+            let around = Around {
+                buttons: vec![],
+                drafted: false,
+                small: false,
+            };
+            let weight = weighs(&class, &click(), &t, &around);
+            assert_eq!(weight.is_none(), goes, "{name}: {dialog}: {weight:?}");
+        }
     }
 
     #[test]
@@ -495,6 +838,7 @@ mod tests {
         let mut around = Around {
             buttons: Vec::new(),
             small: true,
+            drafted: false,
         };
         assert!(!goes_ahead(&class, &click(), &t, &around));
         around.small = false;

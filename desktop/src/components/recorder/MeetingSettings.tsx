@@ -6,7 +6,7 @@ import {
   setMeetingSettings,
   type MeetingSettingsDto,
 } from "../../lib/bridge";
-import { SectionTitle, SettingRow, Switch } from "./ui";
+import { HelpLine, SectionTitle, SettingRow, Switch } from "./ui";
 
 /**
  * Settings → Transcription → Meeting notes. On: a recording that captures
@@ -103,7 +103,7 @@ export function MeetingSettings() {
               ? t("transcriber", { model: settings.transcriptionModel })
               : t("noTranscriber")}
           </li>
-          {voicesLine && <li>{voicesLine}</li>}
+          {voicesLine && <li><HelpLine text={voicesLine} more={voicesLine === t("voicesFailed") ? t("moreVoicesFailed") : undefined} /></li>}
           <li>{settings.notesWriter ? t("writer", { writer: settings.notesWriter }) : settings.notesWriterProblem}</li>
           <li>{t("systemAudio")}</li>
         </ul>

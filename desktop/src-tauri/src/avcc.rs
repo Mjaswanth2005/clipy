@@ -33,7 +33,7 @@ impl ParameterSets {
         !self.sps.is_empty() && !self.pps.is_empty()
     }
 
-    fn push(&mut self, nal: &[u8]) {
+    pub(crate) fn push(&mut self, nal: &[u8]) {
         let Some(&header) = nal.first() else { return };
         // forbidden_zero_bit must be 0.
         if header & 0x80 != 0 {

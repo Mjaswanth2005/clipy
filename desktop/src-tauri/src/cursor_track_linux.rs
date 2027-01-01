@@ -93,7 +93,10 @@ const XK_UPPER_V: u32 = 0x0056;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum KeyKind {
     Shift,
+    /// Left Control.
     Control,
+    /// Apart from the left one because it can be the dictate key.
+    RightControl,
     /// Alt or Meta: Option on a Mac keyboard.
     Alt,
     /// Super or Hyper: the Windows / Command key.
@@ -110,6 +113,10 @@ impl KeyKind {
     pub(crate) fn is_modifier(self) -> bool {
         !matches!(self, KeyKind::Escape | KeyKind::Other)
     }
+
+    pub(crate) fn is_control(self) -> bool {
+        matches!(self, KeyKind::Control | KeyKind::RightControl)
+    }
 }
 
 /// The kind of a key from its keysym row (`GetKeyboardMapping`): the first
@@ -120,7 +127,8 @@ pub(crate) fn kind_from_keysyms(row: &[u32]) -> KeyKind {
     };
     match keysym {
         XK_SHIFT_L | XK_SHIFT_R => KeyKind::Shift,
-        XK_CONTROL_L | XK_CONTROL_R => KeyKind::Control,
+        XK_CONTROL_L => KeyKind::Control,
+        XK_CONTROL_R => KeyKind::RightControl,
         XK_META_L | XK_META_R | XK_ALT_L | XK_ALT_R => KeyKind::Alt,
         XK_SUPER_L | XK_SUPER_R | XK_HYPER_L | XK_HYPER_R => KeyKind::Super,
         XK_CAPS_LOCK | XK_SHIFT_LOCK => KeyKind::CapsLock,
@@ -133,12 +141,14 @@ pub(crate) fn kind_from_keysyms(row: &[u32]) -> KeyKind {
 /// The slot an X keycode takes in the tracker's 128-slot key map. Modifiers
 /// take their macOS virtual key code (54 to 63), which the sidecar keeps, so
 /// a Flare is a held 59 on every platform; left and right share a code, as on
-/// Windows. Every other key takes a slot outside 54..=63, which
-/// `sidecar_key_code` then records as "a key that is not a modifier".
-pub(crate) fn key_slot(keycode: u8, kind: KeyKind) -> usize {
+/// Windows, but for Right Control while it dictates (`right_dictates`). Every
+/// other key takes a slot outside 54..=63, which `sidecar_key_code` then
+/// records as "a key that is not a modifier".
+pub(crate) fn key_slot(keycode: u8, kind: KeyKind, right_dictates: bool) -> usize {
     match kind {
         KeyKind::Shift => 56,
-        KeyKind::Control => 59,
+        KeyKind::RightControl if right_dictates => super::DICTATE_SLOT,
+        KeyKind::Control | KeyKind::RightControl => 59,
         KeyKind::Alt => 58,
         KeyKind::Super => 55,
         KeyKind::CapsLock => 57,
@@ -330,7 +340,7 @@ pub(crate) fn held_keys() -> Option<Vec<(u8, KeyKind)>> {
 pub(crate) fn keyboard_state() -> Option<[bool; KEY_STATES]> {
     let mut slots = [false; KEY_STATES];
     for (code, kind) in held_keys()? {
-        slots[key_slot(code, kind)] = true;
+        slots[key_slot(code, kind, crate::talk::right_ctrl_dictates())] = true;
     }
     Some(slots)
 }
@@ -960,16 +970,17 @@ mod escape_watch {
 /// Folds key edges into held state: one press per physical key (autorepeat
 /// and duplicates ignored), and a slot is held while any key mapped to it is
 /// (left and right Control share slot 59). `apply` returns the slot whose
-/// held state changed.
+/// held state changed. A key leaves the slot it went down in, also when Right
+/// Control began or stopped dictating meanwhile.
 pub(crate) struct KeyEdges {
-    keys_down: [bool; 256],
+    keys_down: [Option<u8>; 256],
     slot_counts: [u8; KEY_STATES],
 }
 
 impl Default for KeyEdges {
     fn default() -> Self {
         Self {
-            keys_down: [false; 256],
+            keys_down: [None; 256],
             slot_counts: [0; KEY_STATES],
         }
     }
@@ -981,13 +992,14 @@ impl KeyEdges {
         keycode: u8,
         kind: KeyKind,
         pressed: bool,
+        right_dictates: bool,
     ) -> Option<(usize, bool)> {
         let down = &mut self.keys_down[keycode as usize];
-        if *down == pressed {
+        if down.is_some() == pressed {
             return None;
         }
-        *down = pressed;
-        let slot = key_slot(keycode, kind);
+        let slot = down.map_or_else(|| key_slot(keycode, kind, right_dictates), usize::from);
+        *down = pressed.then_some(slot as u8);
         let count = &mut self.slot_counts[slot];
         if pressed {
             *count = count.saturating_add(1);
@@ -1204,7 +1216,7 @@ mod tests {
     #[test]
     fn keysym_rows_classify_modifiers_escape_and_typing() {
         assert_eq!(kind_from_keysyms(&[XK_CONTROL_L, 0]), KeyKind::Control);
-        assert_eq!(kind_from_keysyms(&[XK_CONTROL_R]), KeyKind::Control);
+        assert_eq!(kind_from_keysyms(&[XK_CONTROL_R]), KeyKind::RightControl);
         assert_eq!(kind_from_keysyms(&[XK_SHIFT_R, 0]), KeyKind::Shift);
         assert_eq!(kind_from_keysyms(&[XK_ALT_L, XK_META_L]), KeyKind::Alt);
         assert_eq!(kind_from_keysyms(&[XK_SUPER_L]), KeyKind::Super);
@@ -1219,16 +1231,18 @@ mod tests {
 
     #[test]
     fn modifiers_take_their_mac_codes_and_typing_never_lands_in_the_modifier_range() {
-        assert_eq!(key_slot(37, KeyKind::Control), 59);
-        assert_eq!(key_slot(105, KeyKind::Control), 59);
-        assert_eq!(key_slot(50, KeyKind::Shift), 56);
-        assert_eq!(key_slot(64, KeyKind::Alt), 58);
-        assert_eq!(key_slot(133, KeyKind::Super), 55);
-        assert_eq!(key_slot(66, KeyKind::CapsLock), 57);
-        assert_eq!(key_slot(108, KeyKind::AltGr), 61);
+        assert_eq!(key_slot(37, KeyKind::Control, false), 59);
+        assert_eq!(key_slot(105, KeyKind::RightControl, false), 59);
+        assert_eq!(key_slot(105, KeyKind::RightControl, true), super::super::DICTATE_SLOT);
+        assert_eq!(key_slot(37, KeyKind::Control, true), 59);
+        assert_eq!(key_slot(50, KeyKind::Shift, false), 56);
+        assert_eq!(key_slot(64, KeyKind::Alt, false), 58);
+        assert_eq!(key_slot(133, KeyKind::Super, false), 55);
+        assert_eq!(key_slot(66, KeyKind::CapsLock, false), 57);
+        assert_eq!(key_slot(108, KeyKind::AltGr, false), 61);
         for code in 8..=255u8 {
             for kind in [KeyKind::Other, KeyKind::Escape] {
-                let slot = key_slot(code, kind);
+                let slot = key_slot(code, kind, false);
                 assert!(slot < KEY_STATES);
                 assert!(
                     !(54..=63).contains(&slot),
@@ -1318,17 +1332,29 @@ mod tests {
     fn key_edges_fold_repeats_and_shared_slots() {
         let mut edges = KeyEdges::default();
         // Left Control down, autorepeat, right Control down: one hold.
-        assert_eq!(edges.apply(37, KeyKind::Control, true), Some((59, true)));
-        assert_eq!(edges.apply(37, KeyKind::Control, true), None);
-        assert_eq!(edges.apply(105, KeyKind::Control, true), None);
+        assert_eq!(edges.apply(37, KeyKind::Control, true, false), Some((59, true)));
+        assert_eq!(edges.apply(37, KeyKind::Control, true, false), None);
+        assert_eq!(edges.apply(105, KeyKind::RightControl, true, false), None);
         // Released only when both are up.
-        assert_eq!(edges.apply(37, KeyKind::Control, false), None);
-        assert_eq!(edges.apply(105, KeyKind::Control, false), Some((59, false)));
+        assert_eq!(edges.apply(37, KeyKind::Control, false, false), None);
+        assert_eq!(edges.apply(105, KeyKind::RightControl, false, false), Some((59, false)));
         // A release never seen pressed changes nothing.
-        assert_eq!(edges.apply(38, KeyKind::Other, false), None);
+        assert_eq!(edges.apply(38, KeyKind::Other, false, false), None);
         // Rolled-over typing on different keys is two presses.
-        assert_eq!(edges.apply(38, KeyKind::Other, true), Some((38, true)));
-        assert_eq!(edges.apply(39, KeyKind::Other, true), Some((39, true)));
+        assert_eq!(edges.apply(38, KeyKind::Other, true, false), Some((38, true)));
+        assert_eq!(edges.apply(39, KeyKind::Other, true, false), Some((39, true)));
+    }
+
+    #[test]
+    fn right_control_that_dictates_is_no_flare_and_leaves_the_slot_it_took() {
+        let mut edges = KeyEdges::default();
+        let slot = super::super::DICTATE_SLOT;
+        assert_eq!(edges.apply(105, KeyKind::RightControl, true, true), Some((slot, true)));
+        // Left Control draws meanwhile.
+        assert_eq!(edges.apply(37, KeyKind::Control, true, true), Some((59, true)));
+        assert_eq!(edges.apply(37, KeyKind::Control, false, true), Some((59, false)));
+        // Let go after it stopped being the dictate key.
+        assert_eq!(edges.apply(105, KeyKind::RightControl, false, false), Some((slot, false)));
     }
 
     #[test]

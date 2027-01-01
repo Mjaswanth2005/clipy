@@ -6,12 +6,12 @@
 //! through the bubble, so the recorder runs the same MediaPipe selfie model
 //! itself through Windows ML (part of Windows 10 and 11, no runtime to ship).
 //!
-//! Only the model's small 256 × 256 mask is handled in Rust. The full-size
-//! per-pixel work (the blur, the cut-out, the background, the soft-focus
-//! Touch up and the exposure gain) is an FFmpeg filter graph, so the frame
-//! budget holds whether or not this crate was built with optimisations. The
-//! decorative frame touches only the border pixels and is painted in Rust,
-//! as `camera_effects.m` does.
+//! The model's mask goes to `clipy-camera-matte`, which cuts the person out
+//! and puts them over the background; that crate is always built with
+//! optimisations. The soft-focus Touch up and the exposure gain are an FFmpeg
+//! filter graph, so the frame budget holds in a dev build too. The decorative
+//! frame touches only the border pixels and is painted here, as
+//! `camera_effects.m` does.
 
 #![cfg(target_os = "windows")]
 
@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use clipy_camera_matte::{Backdrop, Focus, Mask, Matte, Order, Region};
 use ffmpeg::{filter, format::Pixel, frame, software::scaling};
 use windows::core::{Interface, HSTRING};
 use windows::AI::MachineLearning::{
@@ -30,16 +31,13 @@ use windows::AI::MachineLearning::{
 
 use super::windows::VideoFrame;
 use crate::camera_effects::{
-    next_gain, Background, CameraEffects, Canvas, Frame, Look, AUTO_LIGHTING_PROBE_INTERVAL,
-    AUTO_LIGHTING_TARGET_LUMA,
+    next_gain, Background, CameraEffects, Canvas, CanvasCache, Frame, Look,
+    AUTO_LIGHTING_PROBE_INTERVAL, AUTO_LIGHTING_TARGET_LUMA, BLUR_SHARE,
 };
 
 /// The model file inside the bundled `segmentation` resources.
 pub const MODEL_FILE: &str = "selfie_segmenter.onnx";
 
-/// Blur strength as a share of the frame's longest side, as in
-/// `camera_effects.m`.
-const BLUR_SHARE: f64 = 0.035;
 /// Auto lighting adds this contrast with the exposure, as `camera_effects.m`
 /// and the bubble's `cameraLook.ts` do.
 const AUTO_LIGHTING_CONTRAST: f32 = 1.05;
@@ -48,26 +46,6 @@ const AUTO_LIGHTING_DEAD_BAND: f32 = 0.01;
 /// The `colorlevels` instance that applies the exposure gain, addressed by
 /// name so the gain can change while the graph runs.
 const LIGHT_FILTER: &str = "colorlevels@light";
-/// The background is blurred at a quarter size; a wide Gaussian loses nothing
-/// there and costs a sixteenth.
-const BLUR_DOWNSCALE: u32 = 4;
-const BLUR_PASSES: u32 = 2;
-const INK: [u8; 3] = [10, 13, 22];
-const CREAM: [u8; 3] = [250, 246, 240];
-const SUNSET_FROM: [u8; 3] = [255, 77, 41];
-const SUNSET_TO: [u8; 3] = [255, 176, 33];
-
-// Mask refinement: the bubble's `maskRefiner.ts`, plus a motion threshold so
-// smoothing never makes the cut-out trail a moving person.
-const TEMPORAL_WEIGHT: f32 = 0.5;
-/// A per-pixel change above this is movement, not flicker.
-const MOTION_THRESHOLD: f32 = 0.25;
-const TEMPORAL_RESET: Duration = Duration::from_millis(250);
-const GUIDED_EPS: f32 = 1e-3;
-const GUIDED_RADIUS: usize = 2;
-const EDGE_LOW: f32 = 0.3;
-const EDGE_HIGH: f32 = 0.7;
-
 /// A camera frame ready for the encoder, with the time it was captured.
 pub type Composited = (Vec<u8>, Instant);
 
@@ -80,10 +58,8 @@ pub struct FrameSettings {
 }
 
 impl FrameSettings {
-    /// Whether a frame needs the filter graph. A decorative frame alone is
-    /// painted straight onto the pixels.
-    fn needs_graph(&self) -> bool {
-        self.effects.background != Background::Original || self.look.active()
+    fn needs_mask(&self) -> bool {
+        self.effects.background != Background::Original
     }
 }
 
@@ -161,11 +137,12 @@ impl Drop for EffectsPipeline {
     }
 }
 
-/// A refined person mask at the model's size.
+/// The model's mask of the part of a frame the person is in.
 struct MaskFrame {
     data: Vec<u8>,
-    width: u32,
-    height: u32,
+    width: usize,
+    height: usize,
+    region: Region,
 }
 
 struct Segmented {
@@ -185,17 +162,17 @@ fn segmentation_stage(
     // first use and kept, since the model takes a moment to warm up.
     let com = super::windows_camera::ComScope::enter();
     let mut segmenter: Option<Result<Segmenter, String>> = None;
-    let mut refiner = MaskRefiner::default();
+    let mut focus = Focus::default();
     while let Ok(frame) = frames.recv() {
         let settings = settings();
         let mask = settings
-            .filter(|settings| settings.effects.background != Background::Original)
+            .filter(FrameSettings::needs_mask)
             .map(|_| {
                 let segmenter = segmenter.get_or_insert_with(|| match &com {
                     Ok(_) => Segmenter::load(model_path),
                     Err(err) => Err(err.clone()),
                 });
-                mask_for(segmenter, &mut refiner, &frame)
+                mask_for(segmenter, &mut focus, &frame)
             });
         if out.send(Segmented { frame, settings, mask }).is_err() {
             break;
@@ -205,19 +182,59 @@ fn segmentation_stage(
 
 fn mask_for(
     segmenter: &mut Result<Segmenter, String>,
-    refiner: &mut MaskRefiner,
+    focus: &mut Focus,
     frame: &VideoFrame,
 ) -> Result<MaskFrame, String> {
     let segmenter = segmenter.as_mut().map_err(|err| err.clone())?;
     let (width, height) = segmenter.size;
-    let (confidence, guide) = segmenter.segment(&frame.bgra, frame.width, frame.height)?;
-    let mut data = vec![0u8; width * height];
-    refiner.refine(confidence, guide, width, height, frame.captured_at, &mut data);
-    Ok(MaskFrame {
-        data,
-        width: width as u32,
-        height: height as u32,
-    })
+    let (frame_width, frame_height) = (frame.width as usize, frame.height as usize);
+    if focus.wants_survey() {
+        let whole = Region::whole(frame_width, frame_height);
+        focus.survey(&segmenter.segment(&frame.bgra, frame_width, whole)?, width);
+    }
+    let region = focus.region(frame_width, frame_height);
+    let data = segmenter.segment(&frame.bgra, frame_width, region)?;
+    focus.follow(&data, width);
+    Ok(MaskFrame { data, width, height, region })
+}
+
+/// The cut-out of one recording and the background behind it.
+struct Cutout {
+    matte: Matte,
+    canvas: CanvasCache,
+    started: Instant,
+}
+
+impl Cutout {
+    fn new() -> Self {
+        Self {
+            matte: Matte::default(),
+            canvas: CanvasCache::default(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Replaces the background of `frame` in place.
+    fn apply(&mut self, frame: &mut VideoFrame, mask: &MaskFrame, effects: &CameraEffects) -> Result<(), String> {
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let mask = Mask {
+            data: &mask.data,
+            width: mask.width,
+            height: mask.height,
+            stride: mask.width,
+            region: mask.region,
+        };
+        let backdrop = match effects.background {
+            Background::Blur => Backdrop::Blur(BLUR_SHARE),
+            _ => Backdrop::Image(self.canvas.pixels(effects, (width, height), true)?),
+        };
+        let at = frame.captured_at.saturating_duration_since(self.started);
+        if self.matte.composite(&mut frame.bgra, width, height, width * 4, Order::Bgra, mask, backdrop, at) {
+            Ok(())
+        } else {
+            Err("the camera frame does not match its size".to_string())
+        }
+    }
 }
 
 fn compositing_stage(
@@ -226,6 +243,7 @@ fn compositing_stage(
     errors: ErrorSink,
 ) {
     let mut compositor: Option<Compositor> = None;
+    let mut cutout: Option<Cutout> = None;
     // Kept outside the compositor so a rebuilt graph (a changed background
     // or Touch up strength) carries the eased exposure on, without a flash.
     let mut lighting = Lighting::default();
@@ -237,9 +255,10 @@ fn compositing_stage(
             listening = sink(frame);
         }
     };
-    while let Ok(Segmented { frame, settings, mask }) = segmented.recv() {
+    while let Ok(Segmented { mut frame, settings, mask }) = segmented.recv() {
         let Some(settings) = settings else {
             compositor = None;
+            cutout = None;
             reported = None;
             deliver(frame);
             continue;
@@ -247,31 +266,29 @@ fn compositing_stage(
         if !settings.look.auto_lighting {
             lighting = Lighting::default();
         }
-        let decorative = settings.effects.frame;
-        if !settings.needs_graph() {
+        let decorative = &settings.effects;
+        let cut = if settings.needs_mask() {
+            mask.unwrap_or_else(|| Err("no mask for this frame".to_string()))
+                .and_then(|mask| {
+                    cutout
+                        .get_or_insert_with(Cutout::new)
+                        .apply(&mut frame, &mask, &settings.effects)
+                })
+        } else {
+            cutout = None;
+            Ok(())
+        };
+        if cut.is_ok() && !settings.look.active() {
             compositor = None;
             reported = None;
-            let mut frame = frame;
             draw_frame(&mut frame.bgra, frame.width, frame.height, decorative);
             deliver(frame);
             continue;
         }
-        let needs_mask = settings.effects.background != Background::Original;
-        let mask = if needs_mask {
-            mask.unwrap_or_else(|| Err("no mask for this frame".to_string()))
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-        let composited = mask.and_then(|mask| {
+        let composited = cut.and_then(|()| {
             let key = CompositeKey {
                 width: frame.width,
                 height: frame.height,
-                mask_width: mask.as_ref().map_or(0, |mask| mask.width),
-                mask_height: mask.as_ref().map_or(0, |mask| mask.height),
-                background: settings.effects.background,
-                canvas: settings.effects.canvas,
-                canvas_rgb: settings.effects.canvas_rgb,
                 touch_up: touch_up_level(settings.look),
                 auto_lighting: settings.look.auto_lighting,
             };
@@ -281,12 +298,7 @@ fn compositing_stage(
             compositor
                 .as_mut()
                 .ok_or_else(|| "compositor missing".to_string())?
-                .push(
-                    &frame.bgra,
-                    mask.as_ref().map(|mask| mask.data.as_slice()),
-                    frame.captured_at,
-                    &mut lighting,
-                )
+                .push(&frame.bgra, frame.captured_at, &mut lighting)
         });
         match composited {
             Ok(done) => {
@@ -390,10 +402,12 @@ fn mean_luma(bgra: &[u8], width: u32) -> f32 {
 }
 
 /// Paints the decorative frame `camera_effects.m` gives macOS camera-only
-/// recordings: a solid band for Coral, White and Amber, and the geometric,
+/// recordings: a solid band for Coral, White, Amber and a colour of the
+/// person's own, and the geometric,
 /// confetti and botanical patterns at a wider band. Only the border is
 /// touched.
-fn draw_frame(bgra: &mut [u8], width: u32, height: u32, frame: Frame) {
+fn draw_frame(bgra: &mut [u8], width: u32, height: u32, effects: &CameraEffects) {
+    let frame = effects.frame;
     if frame == Frame::None {
         return;
     }
@@ -401,7 +415,7 @@ fn draw_frame(bgra: &mut [u8], width: u32, height: u32, frame: Frame) {
     let decorative = matches!(frame, Frame::Geometric | Frame::Confetti | Frame::Botanical);
     let border = (width.min(height) / if decorative { 18 } else { 80 }).max(3);
     let mut paint = |x: usize, y: usize| {
-        let [r, g, b] = frame_pixel(frame, x, y, border);
+        let [r, g, b] = frame_pixel(effects, x, y, border);
         let at = (y * width + x) * 4;
         if let Some(pixel) = bgra.get_mut(at..at + 4) {
             pixel.copy_from_slice(&[b, g, r, 255]);
@@ -421,11 +435,12 @@ fn draw_frame(bgra: &mut [u8], width: u32, height: u32, frame: Frame) {
 }
 
 /// The frame's colour at a border pixel, RGB, matching `camera_effects.m`.
-fn frame_pixel(frame: Frame, x: usize, y: usize, border: usize) -> [u8; 3] {
-    match frame {
+fn frame_pixel(effects: &CameraEffects, x: usize, y: usize, border: usize) -> [u8; 3] {
+    match effects.frame {
         Frame::None | Frame::Coral => [255, 77, 41],
         Frame::White => [238, 240, 245],
         Frame::Amber => [255, 176, 32],
+        Frame::Solid => effects.frame_rgb,
         // A repeating geometric ribbon.
         Frame::Geometric => {
             let cell = border.max(1);
@@ -472,7 +487,7 @@ struct Segmenter {
     scaler: Option<(u32, u32, scaling::Context)>,
     source: frame::Video,
     rgb: frame::Video,
-    guide: Vec<u8>,
+    packed: Vec<u8>,
     input: Vec<f32>,
     output: Vec<f32>,
 }
@@ -532,16 +547,17 @@ impl Segmenter {
             scaler: None,
             source: frame::Video::empty(),
             rgb: frame::Video::new(Pixel::RGB24, size.0 as u32, size.1 as u32),
-            guide: vec![0; pixels * 3],
+            packed: vec![0; pixels * 3],
             input: vec![0.0; pixels * 3],
             output: vec![0.0; pixels],
         })
     }
 
-    /// Returns the person confidence and the RGB frame it was computed from,
-    /// both at the model's size.
-    fn segment(&mut self, bgra: &[u8], width: u32, height: u32) -> Result<(&[f32], &[u8]), String> {
+    /// Returns the mask of `region` in a frame `frame_width` pixels wide, at
+    /// the model's size: 255 for person.
+    fn segment(&mut self, bgra: &[u8], frame_width: usize, region: Region) -> Result<Vec<u8>, String> {
         let (model_width, model_height) = self.size;
+        let (width, height) = (region.width as u32, region.height as u32);
         if self.scaler.as_ref().map(|(w, h, _)| (*w, *h)) != Some((width, height)) {
             let scaler = scaling::Context::get(
                 Pixel::BGRA,
@@ -556,15 +572,18 @@ impl Segmenter {
             self.scaler = Some((width, height, scaler));
             self.source = frame::Video::new(Pixel::BGRA, width, height);
         }
-        copy_into_plane(&mut self.source, 0, bgra, width as usize * 4);
+        fill_rows(&mut self.source, |y, target| {
+            let start = ((region.y + y) * frame_width + region.x) * 4;
+            target.copy_from_slice(&bgra[start..start + target.len()]);
+        });
         let (_, _, scaler) = self.scaler.as_mut().ok_or("segmentation scaler missing")?;
         scaler
             .run(&self.source, &mut self.rgb)
             .map_err(|e| format!("segmentation scale: {e}"))?;
-        copy_from_plane(&self.rgb, 0, &mut self.guide, model_width * 3);
+        copy_from_plane(&self.rgb, 0, &mut self.packed, model_width * 3);
 
         let pixels = model_width * model_height;
-        for (index, rgb) in self.guide.chunks_exact(3).enumerate() {
+        for (index, rgb) in self.packed.chunks_exact(3).enumerate() {
             for (channel, value) in rgb.iter().enumerate() {
                 let slot = if self.channels_first {
                     channel * pixels + index
@@ -596,139 +615,7 @@ impl Segmenter {
         if count < pixels {
             return Err(format!("segmentation output has {count} values, expected {pixels}"));
         }
-        Ok((&self.output, &self.guide))
-    }
-}
-
-/// The bubble's mask refinement (`maskRefiner.ts`), at the model's size:
-/// temporal smoothing, a guided filter against the camera frame, and a
-/// contrast curve that tightens the soft edge.
-#[derive(Default)]
-struct MaskRefiner {
-    last: Option<Instant>,
-    previous: Vec<f32>,
-    guide: Vec<f32>,
-    mean_guide: Vec<f32>,
-    mean_mask: Vec<f32>,
-    corr_guide: Vec<f32>,
-    corr_guide_mask: Vec<f32>,
-    a: Vec<f32>,
-    b: Vec<f32>,
-    scratch: Vec<f32>,
-}
-
-impl MaskRefiner {
-    fn refine(
-        &mut self,
-        confidence: &[f32],
-        rgb: &[u8],
-        width: usize,
-        height: usize,
-        now: Instant,
-        out: &mut [u8],
-    ) {
-        let pixels = width * height;
-        let fresh = self.previous.len() != pixels
-            || self
-                .last
-                .map_or(true, |last| now.saturating_duration_since(last) > TEMPORAL_RESET);
-        self.last = Some(now);
-        for buffer in [
-            &mut self.previous,
-            &mut self.guide,
-            &mut self.mean_guide,
-            &mut self.mean_mask,
-            &mut self.corr_guide,
-            &mut self.corr_guide_mask,
-            &mut self.a,
-            &mut self.b,
-            &mut self.scratch,
-        ] {
-            buffer.resize(pixels, 0.0);
-        }
-
-        for (i, pixel) in rgb.chunks_exact(3).take(pixels).enumerate() {
-            let value = confidence[i].clamp(0.0, 1.0);
-            // Only small changes are smoothed; a large one is real movement
-            // and is taken at once, so the cut-out does not trail behind.
-            let change = value - self.previous[i];
-            let mask = if fresh || change.abs() > MOTION_THRESHOLD {
-                value
-            } else {
-                self.previous[i] + TEMPORAL_WEIGHT * change
-            };
-            self.previous[i] = mask;
-            let luma =
-                (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) / 255.0;
-            self.guide[i] = luma;
-            self.corr_guide[i] = luma * luma;
-            self.corr_guide_mask[i] = luma * mask;
-        }
-
-        box_filter(&self.guide, &mut self.mean_guide, &mut self.scratch, width, height);
-        box_filter(&self.previous, &mut self.mean_mask, &mut self.scratch, width, height);
-        box_filter_in_place(&mut self.corr_guide, &mut self.scratch, width, height);
-        box_filter_in_place(&mut self.corr_guide_mask, &mut self.scratch, width, height);
-        for i in 0..pixels {
-            let variance = self.corr_guide[i] - self.mean_guide[i] * self.mean_guide[i];
-            let covariance = self.corr_guide_mask[i] - self.mean_guide[i] * self.mean_mask[i];
-            self.a[i] = covariance / (variance + GUIDED_EPS);
-            self.b[i] = self.mean_mask[i] - self.a[i] * self.mean_guide[i];
-        }
-        box_filter_in_place(&mut self.a, &mut self.scratch, width, height);
-        box_filter_in_place(&mut self.b, &mut self.scratch, width, height);
-
-        // Left soft: the edge is sharpened only after the mask is scaled up to
-        // the frame (see `edge_curve`), which is what keeps it from stepping.
-        for i in 0..pixels {
-            let value = (self.a[i] * self.guide[i] + self.b[i]).clamp(0.0, 1.0);
-            out[i] = (value * 255.0).round() as u8;
-        }
-    }
-}
-
-fn box_filter_in_place(values: &mut Vec<f32>, scratch: &mut Vec<f32>, width: usize, height: usize) {
-    let source = std::mem::take(values);
-    let mut target = vec![0.0; source.len()];
-    box_filter(&source, &mut target, scratch, width, height);
-    *values = target;
-}
-
-/// Mean over a (2r+1)² window, clamped at the borders.
-fn box_filter(source: &[f32], target: &mut [f32], scratch: &mut [f32], width: usize, height: usize) {
-    let radius = GUIDED_RADIUS;
-    for y in 0..height {
-        let row = &source[y * width..(y + 1) * width];
-        let (mut sum, mut lo, mut hi) = (0.0f32, 0usize, 0usize);
-        for x in 0..width {
-            let next_hi = (x + radius + 1).min(width);
-            while hi < next_hi {
-                sum += row[hi];
-                hi += 1;
-            }
-            let next_lo = x.saturating_sub(radius);
-            while lo < next_lo {
-                sum -= row[lo];
-                lo += 1;
-            }
-            scratch[y * width + x] = sum / (hi - lo) as f32;
-        }
-    }
-    for x in 0..width {
-        let (mut sum, mut lo, mut hi) = (0.0f32, 0usize, 0usize);
-        for y in 0..height {
-            let next_hi = (y + radius + 1).min(height);
-            while hi < next_hi {
-                sum += scratch[hi * width + x];
-                hi += 1;
-            }
-            let next_lo = y.saturating_sub(radius);
-            while lo < next_lo {
-                sum -= scratch[lo * width + x];
-                lo += 1;
-            }
-            target[y * width + x] = sum / (hi - lo) as f32;
-        }
+        Ok(self.output[..pixels].iter().map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8).collect())
     }
 }
 
@@ -736,23 +623,15 @@ fn box_filter(source: &[f32], target: &mut [f32], scratch: &mut [f32], width: us
 struct CompositeKey {
     width: u32,
     height: u32,
-    /// Zero with an Original background, which needs no mask.
-    mask_width: u32,
-    mask_height: u32,
-    background: Background,
-    canvas: Canvas,
-    canvas_rgb: [u8; 3],
     /// Touch up strength in whole percent, 0 when off.
     touch_up: u8,
     auto_lighting: bool,
 }
 
-/// The FFmpeg graph that puts the cut-out person over the background, then
-/// applies Touch up and the exposure gain.
+/// The FFmpeg graph that applies Touch up and the exposure gain.
 struct Compositor {
     key: CompositeKey,
     graph: filter::Graph,
-    background: Option<frame::Video>,
     /// The exposure gain the graph currently applies.
     gain: f32,
     next_pts: i64,
@@ -760,58 +639,11 @@ struct Compositor {
     pending: VecDeque<(i64, Instant)>,
 }
 
-/// The filter graph for `key` and, for a replaced background, the static
-/// background it is fed.
-fn graph_spec(key: CompositeKey) -> Result<(String, Option<frame::Video>), String> {
-    let CompositeKey { width, height, mask_width, mask_height, .. } = key;
-    let source = |name: &str, w: u32, h: u32, format: &str| {
-        format!("buffer@{name}=video_size={w}x{h}:pix_fmt={format}:time_base=1/30:pixel_aspect=1/1")
-    };
-    let camera = source("camera", width, height, "bgra");
-    // The soft mask is scaled up smoothly first and its edge tightened at
-    // full size, so the edge follows a smooth curve instead of the
-    // model's 256-pixel grid.
-    let mask = format!(
-        "{}[m];[m]scale={width}:{height}:flags=bicubic,format=gray,lut=c0='{}'[mask]",
-        source("mask", mask_width, mask_height, "gray"),
-        edge_curve()
+fn graph_spec(key: CompositeKey) -> String {
+    let CompositeKey { width, height, .. } = key;
+    let mut spec = format!(
+        "buffer@camera=video_size={width}x{height}:pix_fmt=bgra:time_base=1/30:pixel_aspect=1/1"
     );
-    // Composited in YUV, where FFmpeg's overlay is far cheaper than in RGB.
-    let overlay = "[fg];[back][fg]overlay=format=yuv420:eof_action=pass";
-
-    let (mut spec, background) = match key.background {
-        // Stays BGRA: only Touch up needs the YUV detour.
-        Background::Original => (camera, None),
-        Background::Blur => {
-            let blur_width = even(width / BLUR_DOWNSCALE);
-            let blur_height = even(height / BLUR_DOWNSCALE);
-            let radius = box_radius(width, height).min(blur_width.min(blur_height) / 2 - 1).max(1);
-            let chroma_radius = (radius / 2).clamp(1, (blur_width.min(blur_height) / 4).max(2) - 1);
-            // No alpha before the blur, so the background is always opaque;
-            // two box passes approximate the Gaussian and mirror at the edges
-            // instead of fading to black there.
-            (
-                format!(
-                    "{camera},format=yuva420p[cam];{mask};[cam]split[person][scene];\
-                     [scene]scale={blur_width}:{blur_height}:flags=fast_bilinear,format=yuv420p,\
-                     boxblur=luma_radius={radius}:luma_power={BLUR_PASSES}:\
-                     chroma_radius={chroma_radius}:chroma_power={BLUR_PASSES},\
-                     scale={width}:{height}:flags=bilinear[back];\
-                     [person][mask]alphamerge{overlay}"
-                ),
-                None,
-            )
-        }
-        Background::Remove => (
-            format!(
-                "{camera},format=yuva420p[cam];{}[back];{mask};[cam][mask]alphamerge{overlay}",
-                source("background", width, height, "yuv420p")
-            ),
-            Some(to_yuv420(&canvas_frame(key)?)?),
-        ),
-    };
-
-    let in_yuv = key.background != Background::Original;
     if key.touch_up > 0 {
         // The bubble's soft focus: a downscaled copy drawn back over the
         // frame. `blend` keeps `all_opacity` of its first input, so the
@@ -819,29 +651,25 @@ fn graph_spec(key: CompositeKey) -> Result<(String, Option<frame::Video>), Strin
         let (downscale, soft_opacity) = touch_up_blend(key.touch_up);
         let soft_width = even((f64::from(width) / downscale).round() as u32);
         let soft_height = even((f64::from(height) / downscale).round() as u32);
-        if !in_yuv {
-            spec.push_str(",format=yuv420p");
-        }
+        // Mixed in YUV, where FFmpeg's `blend` is far cheaper than in RGB.
         spec.push_str(&format!(
-            "[mix];[mix]split[sharp][soft];\
+            ",format=yuv420p[mix];[mix]split[sharp][soft];\
              [soft]scale={soft_width}:{soft_height}:flags=bilinear,scale={width}:{height}:flags=bilinear[softened];\
              [sharp][softened]blend=all_mode=normal:all_opacity={:.3},format=bgra",
             1.0 - soft_opacity
         ));
-    } else if in_yuv {
-        spec.push_str(",format=bgra");
     }
     if key.auto_lighting {
         // Identity until the first measured gain arrives by command.
         spec.push_str(&format!(",{LIGHT_FILTER}"));
     }
     spec.push_str(",buffersink@out");
-    Ok((spec, background))
+    spec
 }
 
 impl Compositor {
     fn build(key: CompositeKey) -> Result<Self, String> {
-        let (spec, background) = graph_spec(key)?;
+        let spec = graph_spec(key);
         let mut graph = filter::Graph::new();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         // SAFETY: Category 8 — FFI contract. Set on a graph with no filters
@@ -856,24 +684,21 @@ impl Compositor {
         Ok(Self {
             key,
             graph,
-            background,
             gain: 1.0,
             next_pts: 0,
             pending: VecDeque::new(),
         })
     }
 
-    /// Runs one camera frame (with its person mask when the background
-    /// needs one) through the graph, measuring and easing the auto-lighting
+    /// Runs one frame through the graph, measuring and easing the auto-lighting
     /// gain on the way out.
     fn push(
         &mut self,
         bgra: &[u8],
-        mask: Option<&[u8]>,
         captured_at: Instant,
         lighting: &mut Lighting,
     ) -> Result<Vec<Composited>, String> {
-        let CompositeKey { width, height, mask_width, mask_height, .. } = self.key;
+        let CompositeKey { width, height, .. } = self.key;
         if self.key.auto_lighting && self.gain != lighting.gain {
             self.set_gain(lighting.gain)?;
         }
@@ -885,18 +710,6 @@ impl Compositor {
         copy_into_plane(&mut camera, 0, bgra, width as usize * 4);
         camera.set_pts(Some(pts));
         self.add("buffer@camera", &camera)?;
-        if mask_width > 0 {
-            let mask = mask.ok_or("no mask for this frame")?;
-            let mut mask_frame = frame::Video::new(Pixel::GRAY8, mask_width, mask_height);
-            copy_into_plane(&mut mask_frame, 0, mask, mask_width as usize);
-            mask_frame.set_pts(Some(pts));
-            self.add("buffer@mask", &mask_frame)?;
-        }
-        if let Some(background) = &self.background {
-            let mut background = background.clone();
-            background.set_pts(Some(pts));
-            self.add("buffer@background", &background)?;
-        }
         self.pending.push_back((pts, captured_at));
 
         let mut finished = Vec::new();
@@ -997,107 +810,6 @@ impl Compositor {
     }
 }
 
-/// The background behind the cut-out, as a full-size BGRA frame.
-fn canvas_frame(key: CompositeKey) -> Result<frame::Video, String> {
-    let (width, height) = (key.width as usize, key.height as usize);
-    let mut canvas = frame::Video::new(Pixel::BGRA, key.width, key.height);
-    let solid = |rgb: [u8; 3]| Some([rgb[2], rgb[1], rgb[0], 255]);
-    // A camera-only video has nothing to show through, so "clear" is ink, as
-    // on macOS.
-    let fill = match key.canvas {
-        Canvas::Transparent | Canvas::Ink => solid(INK),
-        Canvas::Cream => solid(CREAM),
-        Canvas::Solid => solid(key.canvas_rgb),
-        Canvas::Sunset | Canvas::Aurora | Canvas::Dunes | Canvas::Studio | Canvas::Custom => None,
-    };
-    if let Some(pixel) = fill {
-        let row: Vec<u8> = pixel.repeat(width);
-        fill_rows(&mut canvas, |_, target| target.copy_from_slice(&row));
-        return Ok(canvas);
-    }
-    if key.canvas == Canvas::Sunset {
-        fill_rows(&mut canvas, |y, target| sunset_row(y, width, height, target));
-        return Ok(canvas);
-    }
-
-    let image = crate::camera_effects::background_image(key.canvas)?
-        .ok_or("camera background image is unavailable")?;
-    cover(&image, key.width, key.height, &mut canvas)?;
-    Ok(canvas)
-}
-
-/// The static background, converted once for the YUV graph.
-fn to_yuv420(bgra: &frame::Video) -> Result<frame::Video, String> {
-    let mut yuv = frame::Video::new(Pixel::YUV420P, bgra.width(), bgra.height());
-    scaling::Context::get(
-        Pixel::BGRA,
-        bgra.width(),
-        bgra.height(),
-        Pixel::YUV420P,
-        bgra.width(),
-        bgra.height(),
-        scaling::flag::Flags::BILINEAR,
-    )
-    .and_then(|mut scaler| scaler.run(bgra, &mut yuv))
-    .map_err(|e| format!("camera background conversion: {e}"))?;
-    Ok(yuv)
-}
-
-/// Core Image's gradient runs from its origin at the bottom-left to the top
-/// right, so on screen it goes from bottom-left to top-right.
-fn sunset_row(y: usize, width: usize, height: usize, target: &mut [u8]) {
-    let (w, h) = (width as f32, height as f32);
-    let length = w * w + h * h;
-    let up = h - y as f32 - 0.5;
-    for (x, pixel) in target.chunks_exact_mut(4).enumerate() {
-        let t = (((x as f32 + 0.5) * w + up * h) / length).clamp(0.0, 1.0);
-        let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t).round() as u8;
-        pixel[0] = mix(SUNSET_FROM[2], SUNSET_TO[2]);
-        pixel[1] = mix(SUNSET_FROM[1], SUNSET_TO[1]);
-        pixel[2] = mix(SUNSET_FROM[0], SUNSET_TO[0]);
-        pixel[3] = 255;
-    }
-}
-
-/// Scale an RGBA image to cover `width` × `height` and centre-crop it.
-fn cover(
-    image: &crate::camera_effects::BackgroundImage,
-    width: u32,
-    height: u32,
-    canvas: &mut frame::Video,
-) -> Result<(), String> {
-    let (image_width, image_height) = (image.width as u32, image.height as u32);
-    let factor = (width as f64 / image_width as f64).max(height as f64 / image_height as f64);
-    let scaled_width = ((image_width as f64 * factor).ceil() as u32).max(width);
-    let scaled_height = ((image_height as f64 * factor).ceil() as u32).max(height);
-
-    let mut source = frame::Video::new(Pixel::RGBA, image_width, image_height);
-    copy_into_plane(&mut source, 0, &image.data, image.width * 4);
-    let mut scaled = frame::Video::new(Pixel::BGRA, scaled_width, scaled_height);
-    scaling::Context::get(
-        Pixel::RGBA,
-        image_width,
-        image_height,
-        Pixel::BGRA,
-        scaled_width,
-        scaled_height,
-        scaling::flag::Flags::BILINEAR,
-    )
-    .and_then(|mut scaler| scaler.run(&source, &mut scaled))
-    .map_err(|e| format!("camera background scale: {e}"))?;
-
-    let left = ((scaled_width - width) / 2) as usize;
-    let top = ((scaled_height - height) / 2) as usize;
-    let row_bytes = width as usize * 4;
-    let scaled_stride = scaled.stride(0);
-    let scaled_data = scaled.data(0);
-    fill_rows(canvas, |y, target| {
-        let start = (top + y) * scaled_stride + left * 4;
-        target.copy_from_slice(&scaled_data[start..start + row_bytes]);
-    });
-    Ok(())
-}
-
 fn fill_rows(frame: &mut frame::Video, mut fill: impl FnMut(usize, &mut [u8])) {
     let (width, height) = (frame.width() as usize, frame.height() as usize);
     let stride = frame.stride(0);
@@ -1128,23 +840,6 @@ fn copy_from_plane(frame: &frame::Video, plane: usize, target: &mut Vec<u8>, row
     }
 }
 
-/// FFmpeg expression for the edge contrast curve on an 8-bit mask: a
-/// smoothstep from `EDGE_LOW` to `EDGE_HIGH`, as the bubble applies.
-fn edge_curve() -> String {
-    let low = EDGE_LOW * 255.0;
-    let span = (EDGE_HIGH - EDGE_LOW) * 255.0;
-    format!("st(0,clip((val-{low:.2})/{span:.2},0,1));255*ld(0)*ld(0)*(3-2*ld(0))")
-}
-
-/// Box radius at the reduced blur size whose repeated passes match a Gaussian
-/// of `BLUR_SHARE` of the frame: n passes of width 2r+1 have variance
-/// n((2r+1)^2 - 1)/12.
-fn box_radius(width: u32, height: u32) -> u32 {
-    let sigma = width.max(height) as f64 * BLUR_SHARE / BLUR_DOWNSCALE as f64;
-    let span = (12.0 * sigma * sigma / BLUR_PASSES as f64 + 1.0).sqrt();
-    ((span - 1.0) / 2.0).round().max(1.0) as u32
-}
-
 fn even(value: u32) -> u32 {
     (value & !1).max(2)
 }
@@ -1168,15 +863,10 @@ fn plain_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn key(background: Background, canvas: Canvas) -> CompositeKey {
+    fn key() -> CompositeKey {
         CompositeKey {
             width: 64,
             height: 36,
-            mask_width: if background == Background::Original { 0 } else { 16 },
-            mask_height: if background == Background::Original { 0 } else { 16 },
-            background,
-            canvas,
-            canvas_rgb: [1, 2, 3],
             touch_up: 0,
             auto_lighting: false,
         }
@@ -1193,102 +883,88 @@ mod tests {
         }
     }
 
-    fn run(compositor: &mut Compositor, mask_value: u8, frames: usize) -> Vec<Composited> {
-        let bgra = [200u8, 100, 50, 255].repeat(64 * 36);
-        let mask = vec![mask_value; 16 * 16];
-        run_pixels(compositor, &bgra, Some(&mask), frames, &mut Lighting::default())
-    }
-
     fn run_pixels(
         compositor: &mut Compositor,
         bgra: &[u8],
-        mask: Option<&[u8]>,
         frames: usize,
         lighting: &mut Lighting,
     ) -> Vec<Composited> {
         let mut out = Vec::new();
         for _ in 0..frames {
-            out.extend(compositor.push(bgra, mask, Instant::now(), lighting).unwrap());
+            out.extend(compositor.push(bgra, Instant::now(), lighting).unwrap());
         }
         out
     }
 
-    #[test]
-    fn canvas_replaces_the_background_and_keeps_the_person() {
-        crate::encoder::Mp4Encoder::init_global();
-        let mut compositor = Compositor::build(key(Background::Remove, Canvas::Solid)).unwrap();
-        let background = run(&mut compositor, 0, 3);
-        assert!(!background.is_empty(), "graph produced no frames");
-        assert_eq!(background[0].0.len(), 64 * 36 * 4);
-        assert_close(&background[0].0[..4], [3, 2, 1, 255]);
+    fn camera(width: u32, height: u32, bgra: [u8; 4]) -> VideoFrame {
+        VideoFrame {
+            bgra: bgra.repeat((width * height) as usize),
+            width,
+            height,
+            captured_at: Instant::now(),
+        }
+    }
 
-        let mut compositor = Compositor::build(key(Background::Remove, Canvas::Ink)).unwrap();
-        let person = run(&mut compositor, 255, 3);
-        assert_close(&person[0].0[..4], [200, 100, 50, 255]);
+    /// The left half of the frame is person.
+    fn half_mask(width: usize, height: usize) -> MaskFrame {
+        MaskFrame {
+            data: (0..256 * 256).map(|i| if i % 256 < 128 { 255 } else { 0 }).collect(),
+            width: 256,
+            height: 256,
+            region: Region::whole(width, height),
+        }
     }
 
     #[test]
-    fn edge_is_tightened_after_scaling() {
-        crate::encoder::Mp4Encoder::init_global();
-        // Soft values outside the edge band snap to background or person.
-        let mut compositor = Compositor::build(key(Background::Remove, Canvas::Solid)).unwrap();
-        assert_close(&run(&mut compositor, 60, 3)[0].0[..4], [3, 2, 1, 255]);
-        let mut compositor = Compositor::build(key(Background::Remove, Canvas::Solid)).unwrap();
-        assert_close(&run(&mut compositor, 200, 3)[0].0[..4], [200, 100, 50, 255]);
-        assert!(edge_curve().starts_with("st(0,clip((val-76.50)/102.00,0,1))"));
+    fn canvas_replaces_the_background_and_keeps_the_person() {
+        let effects = CameraEffects {
+            background: Background::Remove,
+            canvas: Canvas::Solid,
+            canvas_rgb: [1, 2, 3],
+            ..CameraEffects::default()
+        };
+        let mut frame = camera(640, 360, [200, 100, 50, 255]);
+        Cutout::new().apply(&mut frame, &half_mask(640, 360), &effects).unwrap();
+        let pixel = |x: usize| &frame.bgra[(180 * 640 + x) * 4..][..4];
+        assert_eq!(pixel(20), [200, 100, 50, 255]);
+        assert_eq!(pixel(620), [3, 2, 1, 255]);
     }
 
     #[test]
     fn blur_keeps_a_flat_scene_flat() {
-        crate::encoder::Mp4Encoder::init_global();
-        let mut compositor = Compositor::build(key(Background::Blur, Canvas::Transparent)).unwrap();
-        let frames = run(&mut compositor, 0, 3);
-        assert!(!frames.is_empty());
-        let middle = (18 * 64 + 32) * 4;
-        assert_close(&frames[0].0[..4], [200, 100, 50, 255]);
-        assert_close(&frames[0].0[middle..middle + 4], [200, 100, 50, 255]);
+        let effects = CameraEffects {
+            background: Background::Blur,
+            ..CameraEffects::default()
+        };
+        // Not a strong blue or green, which would count as a screen.
+        let mut frame = camera(640, 360, [140, 120, 100, 255]);
+        Cutout::new().apply(&mut frame, &half_mask(640, 360), &effects).unwrap();
+        for pixel in frame.bgra.chunks_exact(4) {
+            assert_close(pixel, [140, 120, 100, 255]);
+        }
     }
 
     #[test]
-    fn blur_radius_matches_the_macos_strength() {
-        // 3.5% of 1920 is a sigma of 16.8 at quarter size.
-        assert_eq!(box_radius(1920, 1080), 20);
-        assert_eq!(box_radius(64, 36), 1);
-    }
-
-    #[test]
-    fn full_hd_compositing_cost() {
-        crate::encoder::Mp4Encoder::init_global();
-        let bgra = [90u8, 120, 160, 255].repeat(1920 * 1080);
-        let mask: Vec<u8> = (0..256 * 256).map(|i| if i % 256 < 128 { 255 } else { 0 }).collect();
+    fn full_hd_cutout_cost() {
         for background in [Background::Blur, Background::Remove] {
-            let mut compositor = Compositor::build(CompositeKey {
-                width: 1920,
-                height: 1080,
-                mask_width: 256,
-                mask_height: 256,
+            let effects = CameraEffects {
                 background,
                 canvas: Canvas::Sunset,
-                canvas_rgb: [0, 0, 0],
-                touch_up: 0,
-                auto_lighting: false,
-            })
-            .unwrap();
-            let mut lighting = Lighting::default();
-            for _ in 0..3 {
-                compositor.push(&bgra, Some(&mask), Instant::now(), &mut lighting).unwrap();
+                ..CameraEffects::default()
+            };
+            let mask = half_mask(1920, 1080);
+            let mut cutout = Cutout::new();
+            let mut spent = Duration::ZERO;
+            for index in 0..13 {
+                let mut frame = camera(1920, 1080, [90, 120, 160, 255]);
+                let started = Instant::now();
+                cutout.apply(&mut frame, &mask, &effects).unwrap();
+                // The first frames paint the canvas and fill the caches.
+                if index >= 3 {
+                    spent += started.elapsed();
+                }
             }
-            let started = Instant::now();
-            let mut frames = 0;
-            for _ in 0..10 {
-                frames += compositor
-                    .push(&bgra, Some(&mask), Instant::now(), &mut lighting)
-                    .unwrap()
-                    .len();
-            }
-            let per_frame = started.elapsed() / 10;
-            eprintln!("{background:?} 1080p composite: {per_frame:?} per frame ({frames} out)");
-            assert!(frames >= 9);
+            eprintln!("{background:?} 1080p cut-out: {:?} per frame", spent / 10);
         }
     }
 
@@ -1339,7 +1015,7 @@ mod tests {
                 background: Background::Blur,
                 canvas: Canvas::Transparent,
                 frame: Frame::None,
-                canvas_rgb: [0, 0, 0],
+                ..CameraEffects::default()
             },
             look: Look::default(),
         }
@@ -1415,51 +1091,29 @@ mod tests {
         let bgra: Vec<u8> = camera.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
 
         let path = model_path(Path::new(env!("CARGO_MANIFEST_DIR")));
-        let mut segmenter = Segmenter::load(&path).unwrap();
-        let (mask_width, mask_height) = segmenter.size;
-        let (confidence, guide) = segmenter.segment(&bgra, width, height).unwrap();
-        let mut mask = vec![0u8; mask_width * mask_height];
-        MaskRefiner::default().refine(confidence, guide, mask_width, mask_height, Instant::now(), &mut mask);
-
-        let mut compositor = Compositor::build(CompositeKey {
-            width,
-            height,
-            mask_width: mask_width as u32,
-            mask_height: mask_height as u32,
+        let mut segmenter = Ok(Segmenter::load(&path).unwrap());
+        let mut focus = Focus::default();
+        let mut cutout = Cutout::new();
+        let effects = CameraEffects {
             background: Background::Remove,
             canvas: Canvas::Solid,
             canvas_rgb: [0, 200, 0],
-            touch_up: 0,
-            auto_lighting: false,
-        })
-        .unwrap();
-        let frames = run_pixels(&mut compositor, &bgra, Some(&mask), 2, &mut Lighting::default());
-        let rgba: Vec<u8> = frames[0].0.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            ..CameraEffects::default()
+        };
+        let mut result = Vec::new();
+        for _ in 0..5 {
+            let mut frame = VideoFrame { bgra: bgra.clone(), width, height, captured_at: Instant::now() };
+            let mask = mask_for(&mut segmenter, &mut focus, &frame).unwrap();
+            cutout.apply(&mut frame, &mask, &effects).unwrap();
+            result = frame.bgra;
+        }
+        let rgba: Vec<u8> = result.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let result = image::RgbaImage::from_raw(width, height, rgba).unwrap();
         result.save(&out).unwrap();
         let crop = image::imageops::crop_imm(&result, 800, 0, 320, 320).to_image();
         image::imageops::resize(&crop, 640, 640, image::imageops::FilterType::Nearest)
             .save(out.replace(".png", "-zoom.png"))
             .unwrap();
-    }
-
-    #[test]
-    fn smoothing_follows_real_movement_and_damps_flicker() {
-        let (width, height) = (16, 16);
-        let rgb = vec![128u8; width * height * 3];
-        let start = Instant::now();
-        let mut refiner = MaskRefiner::default();
-        let mut out = vec![0u8; width * height];
-        refiner.refine(&vec![1.0; width * height], &rgb, width, height, start, &mut out);
-        assert_eq!(out[8 * width + 8], 255);
-        // The person moved away: taken at once, not faded over several frames.
-        let later = start + Duration::from_millis(33);
-        refiner.refine(&vec![0.0; width * height], &rgb, width, height, later, &mut out);
-        assert_eq!(out[8 * width + 8], 0);
-        // A small wobble is still smoothed.
-        let settled = later + Duration::from_millis(33);
-        refiner.refine(&vec![0.2; width * height], &rgb, width, height, settled, &mut out);
-        assert!(refiner.previous[8 * width + 8] < 0.2);
     }
 
     /// Where a composite's time goes, stage by stage. Run on demand with
@@ -1495,11 +1149,7 @@ mod tests {
             eprintln!("{label:>28}: {:?}", total / 10);
         };
         time("null", "null");
-        time("to yuva420p", "format=yuva420p");
         time("to yuv420p to bgra", "format=yuv420p,format=bgra");
-        time("quarter scale", "scale=480:270:flags=fast_bilinear");
-        time("quarter blur round trip", "scale=480:270:flags=fast_bilinear,format=yuv420p,boxblur=luma_radius=20:luma_power=2:chroma_radius=10:chroma_power=2,scale=1920:1080:flags=bilinear");
-        time("gray upscale", "scale=256:256,format=gray,scale=1920:1080:flags=bilinear");
 
         let started = Instant::now();
         for _ in 0..10 {
@@ -1514,40 +1164,15 @@ mod tests {
     #[test]
     fn frames_keep_their_capture_time() {
         crate::encoder::Mp4Encoder::init_global();
-        let mut compositor = Compositor::build(key(Background::Remove, Canvas::Cream)).unwrap();
-        let bgra = [0u8; 4].repeat(64 * 36);
-        let mask = vec![0u8; 16 * 16];
+        let mut compositor = Compositor::build(CompositeKey { touch_up: 50, ..key() }).unwrap();
+        let bgra = [240u8, 246, 250, 255].repeat(64 * 36);
         let first = Instant::now();
         let second = first + Duration::from_millis(33);
         let mut lighting = Lighting::default();
-        let mut out = compositor.push(&bgra, Some(&mask), first, &mut lighting).unwrap();
-        out.extend(compositor.push(&bgra, Some(&mask), second, &mut lighting).unwrap());
+        let mut out = compositor.push(&bgra, first, &mut lighting).unwrap();
+        out.extend(compositor.push(&bgra, second, &mut lighting).unwrap());
         assert_eq!(out.first().map(|(_, at)| *at), Some(first));
         assert_close(&out[0].0[..4], [240, 246, 250, 255]);
-    }
-
-    #[test]
-    fn sunset_runs_from_bottom_left_to_top_right() {
-        let mut row = vec![0u8; 8];
-        sunset_row(9, 2, 10, &mut row);
-        assert!(row[2] == 255 && row[1] < 100, "bottom-left is red-orange: {row:?}");
-        sunset_row(0, 2, 10, &mut row);
-        assert!(row[1] > 150, "top-right is amber: {row:?}");
-    }
-
-    #[test]
-    fn refiner_keeps_a_confident_person_and_drops_the_background() {
-        let (width, height) = (16, 16);
-        let confidence: Vec<f32> = (0..width * height)
-            .map(|i| if i % width < 8 { 1.0 } else { 0.0 })
-            .collect();
-        let rgb: Vec<u8> = (0..width * height)
-            .flat_map(|i| if i % width < 8 { [220u8, 200, 180] } else { [20, 30, 40] })
-            .collect();
-        let mut out = vec![0u8; width * height];
-        MaskRefiner::default().refine(&confidence, &rgb, width, height, Instant::now(), &mut out);
-        assert_eq!(out[8 * width + 1], 255);
-        assert_eq!(out[8 * width + 14], 0);
     }
 
     /// Needs the converted model in `src-tauri/segmentation`.
@@ -1564,9 +1189,10 @@ mod tests {
         assert_eq!((model_width, model_height), (256, 256));
         let bgra = [128u8, 128, 128, 255].repeat(320 * 180);
         let started = Instant::now();
-        let (confidence, guide) = segmenter.segment(&bgra, 320, 180).unwrap();
-        assert_eq!(guide.len(), model_width * model_height * 3);
-        assert!(confidence.iter().all(|value| value.is_finite()));
+        let mask = segmenter.segment(&bgra, 320, Region::whole(320, 180)).unwrap();
+        assert_eq!(mask.len(), model_width * model_height);
+        let part = Region { x: 100, y: 20, width: 96, height: 160 };
+        assert_eq!(segmenter.segment(&bgra, 320, part).unwrap().len(), mask.len());
         eprintln!("segmentation took {:?}", started.elapsed());
 
         // Opt-in check against a real photo of a person.
@@ -1580,18 +1206,22 @@ mod tests {
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
             .collect();
         let started = Instant::now();
-        let (confidence, _) = segmenter.segment(&bgra, width, height).unwrap();
-        let person = confidence.iter().filter(|value| **value > 0.5).count() as f64
-            / confidence.len() as f64;
+        let whole = Region::whole(width as usize, height as usize);
+        let mask = segmenter.segment(&bgra, width as usize, whole).unwrap();
+        let person = mask.iter().filter(|value| **value > 127).count() as f64 / mask.len() as f64;
         eprintln!("portrait: {:.1}% person in {:?}", person * 100.0, started.elapsed());
         assert!((0.3..0.7).contains(&person), "person share {person}");
+    }
+
+    fn framed(frame: Frame) -> CameraEffects {
+        CameraEffects { frame, ..CameraEffects::default() }
     }
 
     #[test]
     fn frames_are_painted_only_on_the_border() {
         let (width, height) = (64u32, 36u32);
         let mut bgra = [255u8; 4].repeat(64 * 36);
-        draw_frame(&mut bgra, width, height, Frame::Coral);
+        draw_frame(&mut bgra, width, height, &framed(Frame::Coral));
         // The band is max(3, 36 / 80) = 3 pixels, in BGRA.
         assert_eq!(&bgra[..4], &[41, 77, 255, 255]);
         let inside = (3 * 64 + 3) * 4;
@@ -1601,13 +1231,20 @@ mod tests {
         let right_edge = (18 * 64 + 63) * 4;
         assert_eq!(&bgra[right_edge..right_edge + 4], &[41, 77, 255, 255]);
 
+        // A colour of the person's own is the same plain band.
+        let mut custom = [255u8; 4].repeat(64 * 36);
+        let effects = CameraEffects { frame_rgb: [18, 52, 86], ..framed(Frame::Solid) };
+        draw_frame(&mut custom, width, height, &effects);
+        assert_eq!(&custom[..4], &[86, 52, 18, 255]);
+        assert_eq!(&custom[inside..inside + 4], &[255, 255, 255, 255]);
+
         let mut none = [255u8; 4].repeat(64 * 36);
-        draw_frame(&mut none, width, height, Frame::None);
+        draw_frame(&mut none, width, height, &framed(Frame::None));
         assert!(none.iter().all(|byte| *byte == 255));
 
         // Decorative frames alternate along the band.
         let mut geometric = [0u8; 4].repeat(64 * 36);
-        draw_frame(&mut geometric, width, height, Frame::Geometric);
+        draw_frame(&mut geometric, width, height, &framed(Frame::Geometric));
         let first_cell = (64 + 1) * 4;
         assert_eq!(&geometric[first_cell..first_cell + 4], &[41, 77, 255, 255]);
         let next_cell = (64 + 3) * 4;
@@ -1619,12 +1256,12 @@ mod tests {
         crate::encoder::Mp4Encoder::init_global();
         let key = CompositeKey {
             touch_up: 100,
-            ..key(Background::Original, Canvas::Transparent)
+            ..key()
         };
         let mut lighting = Lighting::default();
         let flat = [200u8, 100, 50, 255].repeat(64 * 36);
         let mut compositor = Compositor::build(key).unwrap();
-        let out = run_pixels(&mut compositor, &flat, None, 3, &mut lighting);
+        let out = run_pixels(&mut compositor, &flat, 3, &mut lighting);
         assert!(!out.is_empty(), "graph produced no frames");
         assert_close(&out[0].0[..4], [200, 100, 50, 255]);
 
@@ -1633,7 +1270,7 @@ mod tests {
             .flat_map(|i| if i % 64 < 32 { [200u8, 100, 50, 255] } else { [20, 40, 60, 255] })
             .collect();
         let mut compositor = Compositor::build(key).unwrap();
-        let out = run_pixels(&mut compositor, &split, None, 3, &mut lighting);
+        let out = run_pixels(&mut compositor, &split, 3, &mut lighting);
         let pixel = |x: usize| &out[0].0[(18 * 64 + x) * 4..(18 * 64 + x) * 4 + 4];
         assert_close(pixel(2), [200, 100, 50, 255]);
         assert_close(pixel(61), [20, 40, 60, 255]);
@@ -1646,12 +1283,12 @@ mod tests {
         crate::encoder::Mp4Encoder::init_global();
         let key = CompositeKey {
             auto_lighting: true,
-            ..key(Background::Original, Canvas::Transparent)
+            ..key()
         };
         let mut lighting = Lighting::default();
         let dark = [30u8, 30, 30, 255].repeat(64 * 36);
         let mut compositor = Compositor::build(key).unwrap();
-        let out = run_pixels(&mut compositor, &dark, None, 48, &mut lighting);
+        let out = run_pixels(&mut compositor, &dark, 48, &mut lighting);
         assert!(out.len() >= 40, "{} frames", out.len());
         assert!(lighting.gain > 1.2, "gain eased up: {}", lighting.gain);
         let (first, last) = (out[0].0[0], out[out.len() - 1].0[0]);
@@ -1659,7 +1296,7 @@ mod tests {
 
         // A bright scene brings it back down.
         let bright = [240u8, 240, 240, 255].repeat(64 * 36);
-        let out = run_pixels(&mut compositor, &bright, None, 96, &mut lighting);
+        let out = run_pixels(&mut compositor, &bright, 96, &mut lighting);
         assert!(lighting.gain < 1.0, "gain eased down: {}", lighting.gain);
         assert!(out[out.len() - 1].0[0] < 235);
     }

@@ -22,6 +22,7 @@ import {
   backdropIsNoop,
   gradientCss,
   gradientPreset,
+  isHexColor,
   meshCss,
   meshPreset,
   type AutoColors,
@@ -372,6 +373,28 @@ function writeSavedPresets(presets: Backdrop[]): void {
   }
 }
 
+const OWN_FILL_KEY = "clipy:screenshot:backdropColor";
+
+/** The last background color someone picked themselves. */
+function readOwnFill(): string | null {
+  try {
+    const color = window.localStorage.getItem(OWN_FILL_KEY);
+    return color && isHexColor(color) ? color : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeOwnFill(color: string): void {
+  try {
+    window.localStorage.setItem(OWN_FILL_KEY, color);
+  } catch {
+    // Same as the presets: the color just does not stay.
+  }
+}
+
+const RAINBOW = "conic-gradient(#ff3b30, #ffcc00, #34c759, #0a84ff, #af52de, #ff3b30)";
+
 interface BackdropPanelProps {
   theme: EditorChromeTheme;
   backdrop: Backdrop | null;
@@ -391,8 +414,14 @@ const INSET_SWATCHES = ["#ffffff", "#f4f4f5", "#e4e4e7", "#27272a", "#000000"] a
  */
 export function BackdropPanel({ theme, backdrop, autoColors, onChange, disabled, imageUrl }: BackdropPanelProps) {
   const [saved, setSaved] = useState<Backdrop[]>([]);
-  useEffect(() => setSaved(readSavedPresets()), []);
+  const [pickedFill, setPickedFill] = useState<string | null>(null);
+  useEffect(() => {
+    setSaved(readSavedPresets());
+    setPickedFill(readOwnFill());
+  }, []);
   const current = backdrop ?? DEFAULT_BACKDROP;
+  const ownFill =
+    [current.fill, pickedFill].find((fill) => fill && isHexColor(fill) && !(SOLID_BACKDROPS as readonly string[]).includes(fill)) ?? null;
   const update = (patch: Partial<Backdrop>) => onChange({ ...current, ...patch });
 
   const fills = [
@@ -469,6 +498,41 @@ export function BackdropPanel({ theme, backdrop, autoColors, onChange, disabled,
             )}
           </button>
         ))}
+        {/* Any other color. The last one stays on its own swatch. */}
+        {ownFill && (
+          <button
+            type="button"
+            title={ownFill}
+            aria-label={`Background ${ownFill}`}
+            aria-pressed={backdrop !== null && current.fill === ownFill}
+            disabled={disabled}
+            onClick={() => onChange({ ...current, fill: ownFill })}
+            className={`h-7 w-7 rounded-md border transition-transform hover:scale-105 disabled:opacity-40 ${
+              backdrop !== null && current.fill === ownFill
+                ? "border-transparent ring-2 ring-offset-1 ring-current"
+                : "border-black/10"
+            }`}
+            style={{ background: ownFill }}
+          />
+        )}
+        <label
+          title="Custom background color"
+          className="relative h-7 w-7 cursor-pointer overflow-hidden rounded-md border border-black/10"
+          style={{ background: RAINBOW }}
+        >
+          <span className="sr-only">Custom background color</span>
+          <input
+            type="color"
+            value={ownFill ?? "#2f6bd0"}
+            disabled={disabled}
+            onChange={(event) => {
+              setPickedFill(event.target.value);
+              writeOwnFill(event.target.value);
+              onChange({ ...current, fill: event.target.value });
+            }}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
+        </label>
       </div>
 
       <div className="flex flex-col gap-2">
@@ -511,9 +575,7 @@ export function BackdropPanel({ theme, backdrop, autoColors, onChange, disabled,
         <label
           title="Custom inset color"
           className="relative h-5 w-5 cursor-pointer overflow-hidden rounded-full border border-black/15"
-          style={{
-            background: "conic-gradient(#ff3b30, #ffcc00, #34c759, #0a84ff, #af52de, #ff3b30)",
-          }}
+          style={{ background: RAINBOW }}
         >
           <span className="sr-only">Custom inset color</span>
           <input

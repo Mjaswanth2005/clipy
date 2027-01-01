@@ -13,7 +13,7 @@
 import { copyFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { exit, platform } from "node:process";
+import { env, exit, platform } from "node:process";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEST = path.join(HERE, "..", "src-tauri", "segmentation");
@@ -23,7 +23,10 @@ const RUNTIME = ["vision_wasm_internal.js", "vision_wasm_internal.wasm"];
 // model converted to ONNX (opset 11), which is what Windows ML loads.
 const MODELS = ["selfie_segmenter.tflite", "selfie_segmenter.onnx"];
 
-if (platform !== "win32") {
+// Tauri sets TAURI_ENV_PLATFORM for its build commands, also when it builds
+// for Windows on a Mac or Linux.
+const windowsBuild = platform === "win32" || env.TAURI_ENV_PLATFORM === "windows";
+if (!windowsBuild) {
   console.log(`[stage-segmentation-assets] platform=${platform} — skipping (Windows only)`);
   exit(0);
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslations } from "use-intl";
 
 import {
@@ -13,7 +13,7 @@ import { TRANSCRIPTION_PROVIDERS, transcriptionProvider } from "../../edition-lo
 import { getClipyTranscription, setClipyTranscription, type ClipyTranscriptionDto } from "../../lib/bridge";
 import { deviceName, hasAppleSpeech } from "../../lib/platform";
 import { RecordingsOnDevice } from "./RecordingsOnDevice";
-import { Badge, Icon, InfoTip, InlineSelect, SectionTitle, type IconName } from "./ui";
+import { Badge, HelpLine, Icon, InlineSelect, SectionTitle, type IconName } from "./ui";
 
 /** Where speech becomes text for Dictate and Show. Signed in, recordings always use Clipy cloud. */
 export type Where = "device" | "clipy" | "key";
@@ -167,10 +167,10 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
   const reason = !recommended
     ? null
     : !recommended.lowEnd
-      ? t("reasonFast")
+      ? t("moreReasonFast")
       : recommended.memoryGb != null && recommended.logicalCpus != null
-        ? t("reasonSlow", { device: deviceName, memory: recommended.memoryGb, cpus: recommended.logicalCpus })
-        : t("reasonSlowUnknown", { device: deviceName });
+        ? t("moreReasonSlow", { device: deviceName, memory: recommended.memoryGb, cpus: recommended.logicalCpus })
+        : t("moreReasonSlowUnknown", { device: deviceName });
 
   // A low-end PC: a speech model here is not recommended.
   const deviceCaution = recommended?.lowEnd ? [t("notRecommended", { device: deviceName })] : undefined;
@@ -197,14 +197,14 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
             icon: "cloudUpload" as IconName,
             title: t("clipy.title"),
             body: t("clipy.body"),
-            badges: recommended ? [t("recommended", { device: deviceName }), t("beta")] : [t("beta")],
+            badges: recommended ? [t("recommended", { device: deviceName })] : undefined,
           },
         ]
       : []),
     { value: "key", icon: "lock", title: t("key.title"), body: t("key.body") },
   ];
 
-  const fallback = hasAppleSpeech ? t("fallbackMac") : t("fallbackPc", { device: deviceName });
+  const fallback = hasAppleSpeech ? t("moreFallbackMac") : t("moreFallbackPc", { device: deviceName });
 
   // Nothing chosen yet: Clipy cloud transcribes until the speech model on
   // this computer is downloaded, warmed up and fast enough here, then the
@@ -223,8 +223,8 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
 
   return (
     <>
-      <SectionTitle>{t("title")}</SectionTitle>
-      <p className="px-5 pb-2 text-[12px] leading-snug text-ink-secondary">{t(cloud ? "introCloud" : "intro")}</p>
+      <SectionTitle more={cloud ? t("moreIntroCloud") : undefined}>{t("title")}</SectionTitle>
+      <HelpLine className="px-5 pb-2 text-ink-secondary" text={t(cloud ? "introCloud" : "intro")} />
       <div
         role="radiogroup"
         aria-label={t("title")}
@@ -273,13 +273,13 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
           the icon. */}
       <div className="mx-5 mt-3 rounded-2xl bg-row px-4 py-3 text-[12px] leading-snug text-ink-secondary">
         {where === "device" && (
-          <Detail
+          <HelpLine
             text={hasAppleSpeech ? t(cloud ? "device.detailCloud" : "device.detail", { device: deviceName }) : t(cloud ? "device.detailPcCloud" : "device.detailPc", { device: deviceName })}
-            more={[cloud ? t("device.moreCloud") : null, reason]}
+            more={[cloud ? t("device.moreCloud") : hasAppleSpeech ? null : t("device.morePc"), reason]}
           />
         )}
         {where === "clipy" && (
-          <Detail text={t("clipy.detail")} more={[t("clipy.more", { device: deviceName }), fallback, reason]} />
+          <HelpLine text={t("clipy.detail")} more={[t("clipy.moreSignIn"), t("clipy.more", { device: deviceName }), fallback, reason]} />
         )}
         {where === "clipy" && modelNote && <p className="mt-1.5">{modelNote}</p>}
         {where === "key" && (
@@ -300,7 +300,7 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
               />
             </div>
             {providerInfo && (
-              <Detail
+              <HelpLine
                 text={t(cloud ? "key.detailCloud" : "key.detail", { provider: providerInfo.name, host: providerInfo.host })}
                 more={[t(cloud ? "key.moreCloud" : "key.more", { device: deviceName }), fallback]}
               />
@@ -350,17 +350,5 @@ export function TranscribeWith({ onChange }: { onChange?: (where: Where) => void
       </div>
       {cloud && <RecordingsOnDevice />}
     </>
-  );
-}
-
-/** The line under the choice, with what else there is to know behind the icon. */
-function Detail({ text, more }: { text: string; more: Array<string | null> }) {
-  const id = useId();
-  const rest = more.filter((line): line is string => !!line);
-  return (
-    <div className="flex items-start gap-1">
-      <p id={id} className="min-w-0 flex-1">{text}</p>
-      {rest.length > 0 && <InfoTip text={rest} labelledBy={id} />}
-    </div>
   );
 }

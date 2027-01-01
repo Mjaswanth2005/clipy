@@ -306,10 +306,10 @@ impl Default for VideoOptionsDto {
     }
 }
 
-/// How a "Specific window" source is recorded on macOS.
+/// How a "Specific window" source is recorded on macOS and Linux (X11).
 ///
-/// `Window` records only the selected window's own pixels through
-/// ScreenCaptureKit's desktop-independent window filter: other windows that
+/// `Window` records only the selected window's own pixels (ScreenCaptureKit's
+/// desktop-independent window filter; Composite on X11): other windows that
 /// cover it never appear, and the picture follows the window when it moves.
 /// Clipy's camera bubble and Flare are separate windows, so they cannot be in
 /// it. `Area` is the fixed display crop: the
@@ -325,9 +325,9 @@ pub enum WindowCaptureModeDto {
 }
 
 /// True when this recording captures one window's own pixels, so overlay
-/// windows (camera bubble, Flare) cannot be part of it. macOS only.
+/// windows (camera bubble, Flare) cannot be part of it. Not on Windows.
 pub fn is_window_only_capture(source: Option<&CaptureSourceDto>, video: &VideoOptionsDto) -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "linux"))
         && matches!(source, Some(CaptureSourceDto::Window { .. }))
         && video.window_capture == WindowCaptureModeDto::Window
 }
@@ -1050,7 +1050,7 @@ mod tests {
         // The Windows app records every window as a fixed area.
         assert_eq!(
             is_window_only_capture(Some(&window), &window_mode),
-            cfg!(target_os = "macos")
+            !cfg!(target_os = "windows")
         );
         assert!(!is_window_only_capture(Some(&window), &area_mode));
         assert!(!is_window_only_capture(Some(&display), &window_mode));

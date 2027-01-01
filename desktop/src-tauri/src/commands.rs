@@ -3749,6 +3749,22 @@ mod recording_controls_tests {
     }
 }
 
+/// Lets a click-through overlay lie where it is put. Window managers push an
+/// ordinary window out from under a desktop panel, so one sized to the whole
+/// display landed a panel's height too low, and everything drawn in it did.
+/// A dock is left alone. Takes effect the next time the window is shown.
+#[cfg(target_os = "linux")]
+pub(crate) fn cover_panels<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    let Some(window) = app.get_webview_window(label) else { return };
+    let target = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        use gtk::prelude::*;
+        if let Ok(window) = target.gtk_window() {
+            window.set_type_hint(gtk::gdk::WindowTypeHint::Dock);
+        }
+    });
+}
+
 /// Place a window at a rect in PHYSICAL virtual-desktop pixels (Windows, and
 /// Linux, where X11 root-window pixels are physical too).
 ///
@@ -4080,6 +4096,15 @@ pub fn show_area_select(
     window
         .set_always_on_top(true)
         .map_err(|e| format!("area select always-on-top: {e}"))?;
+    // A desktop panel pushes an ordinary window off the edge it sits on;
+    // only a fullscreen one covers the whole display.
+    #[cfg(target_os = "linux")]
+    {
+        *area_select_display_origin().lock() = (rect.x, rect.y);
+        window
+            .set_fullscreen(true)
+            .map_err(|e| format!("area select fullscreen: {e}"))?;
+    }
     crate::cursor_track::set_ignore_cursor_events(&window, false)
         .map_err(|e| format!("area select cursor events: {e}"))?;
     let _ = app.emit_to("area-select", EVENT_AREA_SELECT_PURPOSE, purpose);
@@ -4116,6 +4141,29 @@ pub fn hide_area_select(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// The top-left of the display the overlay was last opened for, in root pixels.
+#[cfg(target_os = "linux")]
+fn area_select_display_origin() -> &'static parking_lot::Mutex<(f64, f64)> {
+    static ORIGIN: parking_lot::Mutex<(f64, f64)> = parking_lot::const_mutex((0.0, 0.0));
+    &ORIGIN
+}
+
+/// How far from its display's corner the overlay really is. Nothing once it
+/// is fullscreen, but the window manager has the last word on that.
+#[cfg(target_os = "linux")]
+fn area_select_offset(app: &AppHandle) -> (f64, f64) {
+    let origin = *area_select_display_origin().lock();
+    app.get_webview_window("area-select")
+        .and_then(|window| window.inner_position().ok())
+        .map(|at| (f64::from(at.x) - origin.0, f64::from(at.y) - origin.1))
+        .unwrap_or((0.0, 0.0))
+}
+
+#[cfg(target_os = "windows")]
+fn area_select_offset(_app: &AppHandle) -> (f64, f64) {
+    (0.0, 0.0)
+}
+
 /// The overlay reports the drawn rect in its own CSS pixels, relative to the
 /// display it covers. Bring it into the display's pixel space, which is what
 /// the recorder crops in and what the picker's display rects use.
@@ -4137,9 +4185,10 @@ fn area_select_rect_to_display_pixels(
         .and_then(|window| window.scale_factor().ok())
         .filter(|scale| scale.is_finite() && *scale > 0.0)
         .unwrap_or(1.0);
+    let (offset_x, offset_y) = area_select_offset(app);
     SourceHighlightRectDto {
-        x: (rect.x * scale).round(),
-        y: (rect.y * scale).round(),
+        x: (rect.x * scale + offset_x).round(),
+        y: (rect.y * scale + offset_y).round(),
         width: (rect.width * scale).round(),
         height: (rect.height * scale).round(),
     }
@@ -6578,7 +6627,7 @@ pub async fn update_hotkey(app: AppHandle, hotkey: String) -> Result<(), String>
         return Err(error.to_string());
     }
     if let Some(old_sc) = old_sc.filter(|old| *old != new_sc) {
-        let _ = app.global_shortcut().unregister(old_sc);
+        crate::recorder_actions::let_go(&app, old_sc);
     }
     #[cfg(target_os = "linux")]
     crate::rebind_wayland_portal_hotkey(&hotkey);

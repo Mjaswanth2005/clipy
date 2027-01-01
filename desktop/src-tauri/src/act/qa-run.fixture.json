@@ -1,0 +1,11 @@
+{
+  "durationMs": 1200,
+  "ranAt": "2026-12-28T07:00:00Z",
+  "runId": "r1",
+  "scriptId": "MARK",
+  "steps": [
+    { "atMs": 800, "error": null, "expect": null, "n": 1, "outcome": "passed", "step": "Sign in as •••" },
+    { "atMs": 1100, "error": "Only you can do this.", "expect": "\"$16.20\" is shown", "n": 2, "outcome": "needs-person", "step": "Press Apply" }
+  ],
+  "title": "Checkout"
+}

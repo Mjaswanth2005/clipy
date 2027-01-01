@@ -777,6 +777,7 @@ pub(crate) fn show_main_raw<R: Runtime>(app: &AppHandle<R>) {
         tracing::debug!("show_main refused: capture in progress");
         return;
     }
+    crate::webview_ended::window_opened(app, "main");
     anchor_main_to_tray(app);
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]

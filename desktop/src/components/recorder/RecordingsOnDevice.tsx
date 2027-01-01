@@ -47,7 +47,7 @@ export function RecordingsOnDevice() {
       <SettingRow
         title={title}
         subtitle={t("subtitle")}
-        more={t("more", { device: deviceName })}
+        more={[t("moreChoice"), t("more", { device: deviceName })]}
         trailing={<Switch checked={on === true} disabled={on === null || saving} onChange={(next) => void toggle(next)} label={title} />}
       />
       {error && <p className="px-5 pt-2 text-[12px] text-flash-600">{error}</p>}

@@ -504,8 +504,17 @@ test("A Clipy Local Linux package built here ships no file the official Clipy pa
     const localPaths = Object.keys(local.bundle.linux[format].files ?? {});
     assert.ok(officialPaths.length > 0, `the official ${format} adds files`);
     assert.ok(localPaths.length > 0, `the local ${format} adds files`);
-    const shared = localPaths.filter((p) => officialPaths.includes(p));
+    // An AppImage installs nothing, so its files can't clash with another
+    // package's, and each one carries the libraries a plain desktop may lack.
+    const shared = localPaths.filter((p) => officialPaths.includes(p))
+      .filter((p) => format !== "appimage" || !p.startsWith("/usr/lib/"));
     assert.deepEqual(shared, [], `the local ${format} must not ship the official app's files`);
+  }
+  // linuxdeploy leaves libjack out and a stock Ubuntu has none, so neither
+  // AppImage starts there without its own. Each config names it, because the
+  // public repository has only the local one.
+  for (const name of ["tauri.linux.conf.json", "tauri.local.linux.conf.json"]) {
+    assert.ok(readConfig(name).bundle.linux.appimage.files["/usr/lib/libjack.so.0"], `${name} carries libjack`);
   }
 });
 
@@ -569,6 +578,8 @@ test("Linux bundles deb, AppImage and rpm with a .desktop entry, MIME type and e
   const wrapper = readFileSync(path.join(desktopDir, "scripts/tauri-local.mjs"), "utf8");
   assert.match(wrapper, /const LINUX_EXTRA_ICON_SIZES = \[16, 24, 48, 256\];/);
   assert.match(wrapper, /src-tauri\/icons\/hicolor/);
+  // Fedora has no /usr/lib/x86_64-linux-gnu, so a build looks libjack up.
+  assert.match(wrapper, /"\/usr\/lib\/libjack\.so\.0": library/);
 });
 
 function linuxSherpaFixture(t) {

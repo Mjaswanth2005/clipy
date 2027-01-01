@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::config::PlannerConfig;
+pub use http::DEEPSEEK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -61,6 +62,7 @@ pub(crate) struct Reply {
     /// Does it arrive piece by piece? Otherwise it comes all at once.
     streams: bool,
     times: Arc<Mutex<Times>>,
+    served: Arc<Mutex<[String; 3]>>,
 }
 
 /// How long after the question.
@@ -83,10 +85,12 @@ impl Reply {
         let end = tx.clone();
         let times = Arc::<Mutex<Times>>::default();
         let asked = Instant::now();
+        let served = Arc::<Mutex<[String; 3]>>::default();
         let work = work(Sink {
             tx,
             asked,
             times: Arc::clone(&times),
+            served: Arc::clone(&served),
         });
         let done = Arc::clone(&times);
         let task = tokio::spawn(async move {
@@ -101,6 +105,7 @@ impl Reply {
             task,
             streams,
             times,
+            served,
         }
     }
 
@@ -116,6 +121,18 @@ impl Reply {
     /// After an error: whether it was about how much may be asked.
     pub fn short(&self) -> Option<Short> {
         lock(&self.times).short
+    }
+
+    /// The company that a go-between passed it on to and how fast a service of
+    /// theirs, and the go-between's own number for the answer.
+    pub fn served(&self) -> (Option<String>, Option<String>) {
+        let [company, tier, id] = lock(&self.served).clone();
+        let by: Vec<String> = [company, tier]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is = |s: String| Some(s).filter(|s| !s.is_empty());
+        (is(by.join(", ")), is(id))
     }
 
     /// The next piece. None: the answer is complete.
@@ -138,6 +155,7 @@ pub(crate) struct Sink {
     tx: UnboundedSender<Result<String, PlanError>>,
     asked: Instant,
     times: Arc<Mutex<Times>>,
+    served: Arc<Mutex<[String; 3]>>,
 }
 
 impl Sink {
@@ -150,6 +168,14 @@ impl Sink {
     /// Said right before the error that ends the answer.
     fn short(&self, short: Option<Short>) {
         lock(&self.times).short = short;
+    }
+
+    fn served(&self, said: [Option<&str>; 3]) {
+        for (kept, said) in lock(&self.served).iter_mut().zip(said) {
+            if let Some(said) = said {
+                *kept = crate::folder::one_line(said, 80);
+            }
+        }
     }
 
     fn text(&self, text: &str) {
@@ -173,8 +199,13 @@ impl Planner {
             PlannerConfig::ClaudeCli { path, model } => {
                 Planner::Cli(cli::Cli::claude(path.as_deref(), model.clone(), system)?)
             }
-            PlannerConfig::CodexCli { path, model } => {
-                Planner::Cli(cli::Cli::codex(path.as_deref(), model.clone(), system)?)
+            PlannerConfig::CodexCli {
+                path,
+                model,
+                slower,
+            } => {
+                let codex = cli::Cli::codex(path.as_deref(), model.clone(), system)?;
+                Planner::Cli(codex.slower(*slower))
             }
             PlannerConfig::OpenAi { provider, vision } => {
                 Planner::Http(http::Http::openai(provider, *vision, system)?)
@@ -213,6 +244,14 @@ impl Planner {
     pub fn warm_next(&mut self) {
         if let Planner::Cli(cli) = self {
             cli.warm();
+        }
+    }
+
+    /// The quick model does not get on. False: nothing else to try.
+    pub fn stronger(&mut self) -> bool {
+        match self {
+            Planner::Cli(cli) => cli.stronger(),
+            Planner::Scripted(_) | Planner::Http(_) => false,
         }
     }
 

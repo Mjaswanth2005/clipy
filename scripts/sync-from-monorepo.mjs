@@ -84,15 +84,14 @@ const MOMENTS_IMPORTS = {
  * stripped. Each must match exactly once, so a change in lib/ fails loudly
  * here instead of silently diverging.
  *
- * The planner classifies model errors by message prefix. The hosted client
- * names OpenRouter; the open client talks to any provider, so its messages
- * (moments/src/llm.ts, MODEL_ERROR) are provider-neutral and the prefixes
- * follow them.
+ * The hosted planner classifies model errors by the hosted client's error
+ * codes. The open client's errors have none, so there the planner goes by the
+ * start of their messages (moments/src/llm.ts, MODEL_ERROR).
  */
 const REPLACEMENTS = {
   "server/localMomentPlan.ts": [
-    ["startsWith('OpenRouter JSON parse failed')", "startsWith('Model provider JSON parse failed')"],
-    ["startsWith('OpenRouter returned no completion')", "startsWith('Model provider returned no completion')"],
+    ["error.code === 'json_parse_failed'", "error.message.startsWith('Model provider JSON parse failed')"],
+    ["error.code === 'empty_completion'", "error.message.startsWith('Model provider returned no completion')"],
   ],
 };
 

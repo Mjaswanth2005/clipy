@@ -47,8 +47,10 @@ export function ModelDownloadNotice({
   const t = useTranslations("desktop.modelNotice");
   const [status, setStatus] = useState<ModelAutoDownloadDto | null>(null);
   const [fraction, setFraction] = useState<number | null>(null);
-  // Clipy cloud transcribes until the model is in, for someone starting out.
+  // Clipy cloud transcribes until the model is in, or stays on a new install,
+  // where the model is only its fallback.
   const [cloud, setCloud] = useState(false);
+  const [stays, setStays] = useState(false);
 
   useEffect(() => {
     let disposed = false;
@@ -57,7 +59,11 @@ export function ModelDownloadNotice({
       .then((s) => !disposed && setStatus(s))
       .catch(() => {});
     getClipyTranscription()
-      .then((clipy) => !disposed && setCloud(clipy.supported && clipy.on))
+      .then((clipy) => {
+        if (disposed) return;
+        setCloud(clipy.supported && clipy.on);
+        setStays(clipy.supported && clipy.on && clipy.stays === true);
+      })
       .catch(() => {});
     void onModelAutoDownload((s) => {
       if (disposed) return;
@@ -132,13 +138,13 @@ export function ModelDownloadNotice({
             {t("downloadingTitle", { model: model.label })}
           </p>
           <p className="mt-0.5 text-[12px] leading-snug text-ink-secondary">
-            {paused ?? t(hasAppleSpeech ? "downloadingBody" : "downloadingBodyWindows", { size: megabytes(model.sizeBytes), device: deviceName })}
+            {paused ?? t(stays ? "downloadingBodyCloud" : hasAppleSpeech ? "downloadingBody" : "downloadingBodyWindows", { size: megabytes(model.sizeBytes), device: deviceName })}
             {/* The model only becomes the engine once it is complete
                 (`chosen_model` in transcription_models.rs), so say what
                 transcribes until then: Clipy's online transcription while
                 Clipy cloud is in use (Windows, Linux, and a Mac starting
                 out), Apple Speech otherwise. */}
-            {status.engine === "apple" && <> {t(hasAppleSpeech && !cloud ? "meanwhile" : "meanwhileOnline")}</>}
+            {!stays && status.engine === "apple" && <> {t(hasAppleSpeech && !cloud ? "meanwhile" : "meanwhileOnline")}</>}
           </p>
           <div className="mt-2 flex items-center gap-2.5">
             <div

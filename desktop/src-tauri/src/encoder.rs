@@ -299,33 +299,7 @@ impl Mp4Encoder {
         let video = VideoLane::open(&mut output, &cfg, global_header, candidates)?;
         let audio = AudioLane::open(&mut output, global_header)?;
 
-        // Fragmented-MP4 muxer flags. These must be set on `write_header`
-        // via the options dict — the muxer reads them once and bakes
-        // the file shape decision in for the rest of the run.
-        // Stock streaming-MP4 combo: empty moov at the start, fragments
-        // emitted at every keyframe. We skip the optional mfra/tfra/mfro
-        // trailer because the file is tailed while recording and those
-        // footer indexes are not needed for playback from moof/mdat
-        // fragments. On macOS/ffmpeg 7 the trailer write can otherwise
-        // return a bogus OS error after all media packets are already
-        // flushed.
-        let mut opts = Dictionary::new();
-        opts.set(
-            "movflags",
-            "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
-        );
-        // The streaming uploader tails this file — fragment cadence IS the
-        // upload latency. frag_keyframe alone cuts only at GOP boundaries
-        // (2 s), and movenc buffers the open fragment in memory, so bytes
-        // reached disk in 2 s bursts. frag_duration cuts at ~1 s even
-        // mid-GOP, and flush_packets pushes each finished fragment through
-        // the avio buffer immediately instead of at the next 32 KiB fill.
-        opts.set("frag_duration", "1000000");
-        opts.set("flush_packets", "1");
-
-        output
-            .write_header_with(opts)
-            .map_err(|e| anyhow!("write_header_with: {e:?}"))?;
+        write_fragmented_header(&mut output)?;
 
         tracing::debug!(
             path = %path_str,
@@ -481,25 +455,12 @@ impl Mp4Encoder {
                 "video timestamps corrected during the take"
             );
         }
-        if let Err(err) = self.output.write_trailer() {
-            if is_fragmented_mp4_trailer_error(err) {
-                tracing::warn!(
-                    "fragmented MP4 trailer write failed after media data was flushed; \
-                     treating as non-fatal: {err:?}"
-                );
-            } else {
-                return Err(anyhow!("write_trailer: {err:?}"));
-            }
-        }
+        write_fragmented_trailer(&mut self.output)?;
         #[cfg(target_os = "linux")]
         self.write_movie_duration();
         Ok(())
     }
 
-    /// Give the finished file its real length in `mvhd`, which `empty_moov`
-    /// left at 0 (see `mp4_boxes::set_movie_duration`). GStreamer, the
-    /// library and viewer player on Linux, reads only that. Best effort: the
-    /// take plays either way.
     #[cfg(target_os = "linux")]
     fn write_movie_duration(&self) {
         let video_end_us = self
@@ -509,22 +470,77 @@ impl Mp4Encoder {
             * i64::from(VIDEO_TIME_BASE)
             / i64::from(SAMPLE_RATE);
         let duration_ms = u64::try_from(video_end_us.max(audio_end_us) / 1000).unwrap_or(0);
-        if duration_ms == 0 {
-            return;
+        write_movie_duration(&self.path, duration_ms);
+    }
+}
+
+/// Write the header of a recording: a fragmented MP4.
+pub(crate) fn write_fragmented_header(output: &mut format::context::Output) -> Result<()> {
+    // Fragmented-MP4 muxer flags. These must be set on `write_header`
+    // via the options dict — the muxer reads them once and bakes
+    // the file shape decision in for the rest of the run.
+    // Stock streaming-MP4 combo: empty moov at the start, fragments
+    // emitted at every keyframe. We skip the optional mfra/tfra/mfro
+    // trailer because the file is tailed while recording and those
+    // footer indexes are not needed for playback from moof/mdat
+    // fragments. On macOS/ffmpeg 7 the trailer write can otherwise
+    // return a bogus OS error after all media packets are already
+    // flushed.
+    let mut opts = Dictionary::new();
+    opts.set(
+        "movflags",
+        "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+    );
+    // The streaming uploader tails this file — fragment cadence IS the
+    // upload latency. frag_keyframe alone cuts only at GOP boundaries
+    // (2 s), and movenc buffers the open fragment in memory, so bytes
+    // reached disk in 2 s bursts. frag_duration cuts at ~1 s even
+    // mid-GOP, and flush_packets pushes each finished fragment through
+    // the avio buffer immediately instead of at the next 32 KiB fill.
+    opts.set("frag_duration", "1000000");
+    opts.set("flush_packets", "1");
+
+    output
+        .write_header_with(opts)
+        .map_err(|e| anyhow!("write_header_with: {e:?}"))?;
+    Ok(())
+}
+
+pub(crate) fn write_fragmented_trailer(output: &mut format::context::Output) -> Result<()> {
+    match output.write_trailer() {
+        Ok(()) => Ok(()),
+        Err(err) if is_fragmented_mp4_trailer_error(err) => {
+            tracing::warn!(
+                "fragmented MP4 trailer write failed after media data was flushed; \
+                 treating as non-fatal: {err:?}"
+            );
+            Ok(())
         }
-        let result = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .and_then(|mut file| {
-                let len = file.metadata()?.len();
-                crate::mp4_boxes::set_movie_duration(&mut file, len, duration_ms)
-            });
-        match result {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("MP4 has no movie header to give its duration"),
-            Err(err) => tracing::warn!("could not write the MP4 duration: {err}"),
-        }
+        Err(err) => Err(anyhow!("write_trailer: {err:?}")),
+    }
+}
+
+/// Give a finished file its real length in `mvhd`, which `empty_moov`
+/// left at 0 (see `mp4_boxes::set_movie_duration`). GStreamer, the
+/// library and viewer player on Linux, reads only that. Best effort: the
+/// take plays either way.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_movie_duration(path: &Path, duration_ms: u64) {
+    if duration_ms == 0 {
+        return;
+    }
+    let result = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .and_then(|mut file| {
+            let len = file.metadata()?.len();
+            crate::mp4_boxes::set_movie_duration(&mut file, len, duration_ms)
+        });
+    match result {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("MP4 has no movie header to give its duration"),
+        Err(err) => tracing::warn!("could not write the MP4 duration: {err}"),
     }
 }
 
@@ -1176,7 +1192,7 @@ fn open_best_video_encoder(
 
 /// The encoder's header (`extradata`): the SPS and PPS the MP4 muxer writes
 /// into the `avcC`. Empty when it has none.
-fn encoder_extradata(encoder: &encoder::Video) -> &[u8] {
+pub(crate) fn encoder_extradata(encoder: &encoder::Video) -> &[u8] {
     // SAFETY: reads the opened context's own buffer, which lives as long as
     // the encoder borrowed here and is not written while it is borrowed.
     unsafe {
@@ -1192,7 +1208,7 @@ fn encoder_extradata(encoder: &encoder::Video) -> &[u8] {
 }
 
 /// Replace a stream's extradata, before the header is written.
-fn set_stream_extradata(stream: &mut format::stream::StreamMut, data: &[u8]) -> Result<()> {
+pub(crate) fn set_stream_extradata(stream: &mut format::stream::StreamMut, data: &[u8]) -> Result<()> {
     use ffmpeg::ffi;
     let size = i32::try_from(data.len()).map_err(|_| anyhow!("extradata too large"))?;
     // SAFETY: codecpar belongs to this stream; FFmpeg frees extradata with
@@ -1409,7 +1425,7 @@ fn encode_test_frames(
 /// extradata, refusing any decoder error (`AV_EF_EXPLODE`). With
 /// `expect_gray`, every frame must still be that flat value. Returns the
 /// frames decoded; none is an error.
-fn round_trip_decode(
+pub(crate) fn round_trip_decode(
     header: &[u8],
     packets: &[ffmpeg::Packet],
     expect_gray: Option<u8>,
@@ -1700,26 +1716,32 @@ fn constrained_vbr_max_bitrate(average_bps: usize) -> usize {
 // Audio lane
 // ---------------------------------------------------------------------------
 
+/// The recorder's sound encoder: AAC, 48 kHz stereo, planar f32 samples.
+pub(crate) fn open_audio_encoder(global_header: bool) -> Result<(Codec, encoder::Audio)> {
+    let codec = encoder::find_by_name("aac")
+        .ok_or_else(|| anyhow!("aac encoder not available in this ffmpeg build"))?;
+    let mut encoder_ctx = codec::context::Context::new_with_codec(codec);
+    encoder_ctx.set_threading(codec::threading::Config::count(2));
+
+    let mut audio_encoder = encoder_ctx.encoder().audio()?;
+    if global_header {
+        audio_encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+    }
+    audio_encoder.set_rate(SAMPLE_RATE);
+    audio_encoder.set_format(Sample::F32(format::sample::Type::Planar));
+    audio_encoder.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
+    audio_encoder.set_bit_rate(320_000);
+    audio_encoder.set_time_base(Rational::new(1, SAMPLE_RATE));
+
+    let audio_encoder = audio_encoder
+        .open()
+        .map_err(|e| anyhow!("audio encoder open: {e:?}"))?;
+    Ok((codec, audio_encoder))
+}
+
 impl AudioLane {
     fn open(output: &mut format::context::Output, global_header: bool) -> Result<Self> {
-        let codec = encoder::find_by_name("aac")
-            .ok_or_else(|| anyhow!("aac encoder not available in this ffmpeg build"))?;
-        let mut encoder_ctx = codec::context::Context::new_with_codec(codec);
-        encoder_ctx.set_threading(codec::threading::Config::count(2));
-
-        let mut audio_encoder = encoder_ctx.encoder().audio()?;
-        if global_header {
-            audio_encoder.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-        audio_encoder.set_rate(SAMPLE_RATE);
-        audio_encoder.set_format(Sample::F32(format::sample::Type::Planar));
-        audio_encoder.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
-        audio_encoder.set_bit_rate(320_000);
-        audio_encoder.set_time_base(Rational::new(1, SAMPLE_RATE));
-
-        let audio_encoder = audio_encoder
-            .open()
-            .map_err(|e| anyhow!("audio encoder open: {e:?}"))?;
+        let (codec, audio_encoder) = open_audio_encoder(global_header)?;
         let frame_size = audio_encoder.frame_size() as usize;
         if frame_size == 0 {
             bail!("AAC encoder reported a zero frame_size");

@@ -146,7 +146,9 @@ function stageLibraries(archive, cache, destDir) {
  * a non-Windows host without `force`.
  */
 export async function stageSherpaOnnx({ force = false } = {}) {
-  if (platform !== "win32" && !force) {
+  // Tauri sets TAURI_ENV_PLATFORM for its build commands, also when it builds
+  // for Windows on a Mac or Linux.
+  if (platform !== "win32" && env.TAURI_ENV_PLATFORM !== "windows" && !force) {
     console.log(`[stage-sherpa-onnx] platform=${platform}, skipping (Windows only)`);
     return null;
   }

@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-shell";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { useTranslations } from "use-intl";
 import { FIELD, ModelProviderSection } from "../../edition-local/LocalPreferences";
 import { getLocalSettings, type LocalSettingsDto } from "../../edition-local/settings-api";
@@ -36,8 +36,9 @@ import {
 import { useDesktopT } from "../../lib/messages";
 import { isMacOS } from "../../lib/platform";
 import { WINDOWS_TALK_KEYS, talkKeycaps, type WindowsTalkKey } from "./ShortcutsEditor";
+import { DoLogins } from "./DoLogins";
 import { SavedTasks } from "./SavedTasks";
-import { InlineSelect, Notice, SectionTitle, SettingRow, Switch } from "./ui";
+import { HelpLine, InfoTip, type InfoText, InlineSelect, Notice, SectionTitle, SettingRow, Switch } from "./ui";
 
 const PILL =
   "shrink-0 rounded-full border border-strong px-3.5 py-1.5 text-[13px] font-semibold text-ink-text transition-colors hover:border-flash-500/50 hover:bg-flash-500/10 hover:text-flash-600 disabled:opacity-50";
@@ -47,7 +48,7 @@ const AGREE =
 const CONTROL_MODEL_URL = "https://huggingface.co/KamilPyc/gemma-4-E2B-skyfall-coreai";
 
 const MODES: ActMode[] = ["preview", "background", "guide", "drive"];
-const BRAINS: ActBrain[] = ["claude", "codex", "provider", "local"];
+const BRAINS: Exclude<ActBrain, "deepSeek">[] = ["claude", "codex", "provider", "local"];
 const LOCAL_APPS: Array<{ value: ActLocalApp; label: string }> = [
   { value: "ollama", label: "Ollama" },
   { value: "lmStudio", label: "LM Studio" },
@@ -58,7 +59,7 @@ function errorText(err: unknown): string {
   return text.replace(/^(Error:\s*)+/, "");
 }
 
-/** Which sentence says what a task sends: exactly one per case. */
+/** Which sentence says what a task sends: exactly one per case (`more…` is its full text). */
 export function dataSentence(to: ActDestination): "what" | "whatPictures" | "whatLocal" | "whatLocalPictures" {
   if (to.kind === "thisComputer") return to.pictures ? "whatLocalPictures" : "whatLocal";
   return to.pictures ? "whatPictures" : "what";
@@ -112,7 +113,7 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
 
   if (!settings) return error ? <div className="px-5 pt-4"><Notice tone="error">{error}</Notice></div> : null;
   if (!settings.supported) {
-    return <div className="px-5 pt-4"><Notice tone="info">{t("unsupported")}</Notice></div>;
+    return <div className="px-5 pt-4"><Notice tone="info"><HelpLine text={t("unsupported")} more={t("moreUnsupported")} /></Notice></div>;
   }
 
   const caps = talk
@@ -149,7 +150,7 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
 
   return (
     <div>
-      <p className="px-5 pb-1 pt-4 text-[12px] leading-snug text-ink-secondary">{t("intro")}</p>
+      <HelpLine className="px-5 pb-1 pt-4 text-ink-secondary" text={t("intro")} more={t("moreIntro")} />
       {error && <div className="px-5 pt-2"><Notice tone="error">{error}</Notice></div>}
       <SettingRow
         icon="cursor"
@@ -169,6 +170,7 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
           />
 
           <SavedTasks />
+          <DoLogins />
 
           <SectionTitle>{t("mode.title")}</SectionTitle>
           <Choices<ActMode>
@@ -178,32 +180,41 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
             onChange={(mode) => save({ mode })}
             items={MODES.map((mode) => {
               const off = mode === "drive" && !settings.driveAllowed;
-              return { value: mode, label: t(`mode.${mode}`), hint: off ? `${t("mode.driveHint")} ${t("mode.driveOff")}` : t(`mode.${mode}Hint`), disabled: off };
+              return { value: mode, label: t(`mode.${mode}`), hint: t(off ? "mode.driveOff" : `mode.${mode}Hint`), disabled: off };
             })}
           />
-          <p className="px-5 pt-3 text-[12px] leading-snug text-ink-secondary">{t("always")}</p>
+          <HelpLine className="px-5 pt-3 text-ink-secondary" text={t("always")} />
+          <SettingRow
+            title={t("auto.title")}
+            subtitle={t("auto.subtitle")}
+            more={[t("auto.more"), t("auto.moreOff"), t("auto.moreNever")]}
+            trailing={
+              <Switch checked={settings.auto} busy={saving} onChange={(auto) => save({ auto })} label={t("auto.title")} />
+            }
+          />
           <SettingRow
             title={t("drive.title")}
             subtitle={t("drive.subtitle")}
+            more={t("drive.more")}
             trailing={
               <Switch checked={settings.driveAllowed} busy={saving} onChange={(driveAllowed) => save({ driveAllowed })} label={t("drive.title")} />
             }
           />
 
           <SectionTitle>{t("brain.title")}</SectionTitle>
-          <p className="-mt-1 px-5 pb-2 text-[12px] leading-snug text-ink-secondary">{t("brain.subtitle")}</p>
+          <HelpLine className="-mt-1 px-5 pb-2 text-ink-secondary" text={t("brain.subtitle")} />
           <Choices<ActBrain>
             label={t("brain.title")}
             value={settings.brain}
             busy={saving}
             onChange={(brain) => save({ brain })}
-            items={BRAINS.map((brain) => ({ value: brain, label: t(`brain.${brain}`), hint: t(`brain.${brain}Hint`) }))}
+            items={[...BRAINS, ...(settings.brain === "deepSeek" ? (["deepSeek"] as const) : [])].map((brain) => ({ value: brain, label: t(`brain.${brain}`), hint: t(`brain.${brain}Hint`) }))}
           />
           <SettingRow
             title={t("backup.title")}
             subtitle={t(`backup.${settings.backup ?? "none"}Hint`)}
             trailing={
-              <InlineSelect<ActBrain | "none">
+              <InlineSelect<NonNullable<ActSettingsDto["backup"]> | "none">
                 ariaLabel={t("backup.title")}
                 value={settings.backup ?? "none"}
                 items={[
@@ -224,7 +235,7 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
                 }}
                 t={tDesktop}
               />
-              <p className="px-5 pt-2 text-[12px] leading-snug text-ink-secondary">{t("brain.providerShared")}</p>
+              <HelpLine className="px-5 pt-2 text-ink-secondary" text={t("brain.providerShared")} />
             </>
           )}
           {uses("local") && <LocalModel key={settings.localApp} settings={settings} saving={saving} onSave={save} />}
@@ -232,6 +243,7 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
             <SettingRow
               title={t("pictures.title")}
               subtitle={t("pictures.subtitle")}
+              more={t("pictures.more")}
               trailing={
                 <Switch checked={settings.pictures} busy={saving} onChange={(pictures) => save({ pictures })} label={t("pictures.title")} />
               }
@@ -265,11 +277,26 @@ export function DoTab({ onShortcuts }: { onShortcuts: () => void }) {
           <SettingRow
             title={t("record.title")}
             subtitle={t("record.subtitle")}
+            more={[t("record.more"), t("record.moreHow")]}
             trailing={
               <Switch checked={settings.record} busy={saving} onChange={(record) => save({ record })} label={t("record.title")} />
             }
           />
-          {settings.record && <p className="px-5 pt-3 text-[12px] leading-snug text-ink-secondary">{t("record.how")}</p>}
+          {settings.sendResults !== null && (
+            <SettingRow
+              title={t("sendResults.title")}
+              subtitle={t("sendResults.subtitle")}
+              more={[t("sendResults.more"), t("sendResults.moreLogins")]}
+              trailing={
+                <Switch
+                  checked={settings.sendResults}
+                  busy={saving}
+                  onChange={(sendResults) => save({ sendResults })}
+                  label={t("sendResults.title")}
+                />
+              }
+            />
+          )}
         </>
       )}
     </div>
@@ -333,8 +360,8 @@ export function TaughtList({
   const [means, setMeans] = useState("");
   return (
     <>
-      <SectionTitle>{t("title")}</SectionTitle>
-      <p className="-mt-1 px-5 pb-2 text-[12px] leading-snug text-ink-secondary">{t("subtitle")}</p>
+      <SectionTitle more={[t("more"), t("moreHint")]}>{t("title")}</SectionTitle>
+      <HelpLine className="-mt-1 px-5 pb-2 text-ink-secondary" text={t("subtitle")} />
       {taught.length > 0 && (
         <ul className="mx-5 divide-y divide-subtle overflow-hidden rounded-2xl border border-subtle">
           {taught.map((item) => (
@@ -372,7 +399,6 @@ export function TaughtList({
         <input type="text" aria-label={t("means")} placeholder={t("means")} value={means} onChange={(event) => setMeans(event.target.value)} className={FIELD} />
         <button type="submit" className={PILL} disabled={!means.trim() || saving}>{t("add")}</button>
       </form>
-      <p className="px-5 pt-2 text-[12px] leading-snug text-ink-secondary">{t("hint")}</p>
     </>
   );
 }
@@ -423,18 +449,24 @@ function LocalModel({
   );
 }
 
-function Card({ title, children, footer }: { title: string; children: ReactNode; footer: ReactNode }) {
+/** One line on what it is, its button, and everything else behind the icon. */
+function Card({ title, more, children, footer }: { title: string; more?: InfoText; children: ReactNode; footer: ReactNode }) {
+  const id = useId();
   return (
     <section className="mx-5 mt-3 rounded-2xl border border-subtle bg-row px-4 py-3.5" aria-label={title}>
-      <h3 className="text-[15px] font-semibold text-ink-text">{title}</h3>
-      <div className="mt-1.5 space-y-1.5 text-[13px] leading-snug text-ink-secondary">{children}</div>
+      <div className="flex items-center gap-1">
+        <h3 id={id} className="text-[15px] font-semibold text-ink-text">{title}</h3>
+        {more && <InfoTip text={more} labelledBy={id} />}
+      </div>
+      <div className="mt-1 space-y-1.5 text-[13px] leading-snug text-ink-secondary">{children}</div>
       <div className="mt-3 flex min-h-[32px] items-center justify-end gap-3">{footer}</div>
     </section>
   );
 }
 
-/** Exactly what a task sends, and to whom, for the model chosen now. */
-function DataAgreement({
+/** What a task sends and to whom, for the model chosen now: in short above the
+ *  button, exactly behind the icon. Also under DeepSeek in Advanced. */
+export function DataAgreement({
   to,
   problem,
   agreed,
@@ -463,10 +495,19 @@ function DataAgreement({
   }
   const here = to.kind === "thisComputer";
   const recipient =
-    to.kind === "claudePlan" ? t("toClaude") : to.kind === "codexPlan" ? t("toCodex") : t("toProvider", { name: to.name, host: to.host });
+    to.kind === "claudePlan" ? t("moreToClaude") : to.kind === "codexPlan" ? t("moreToCodex") : t("moreToProvider", { name: to.name, host: to.host });
+  const sentence = dataSentence(to);
+  const exact = { what: "moreWhat", whatPictures: "moreWhatPictures", whatLocal: "moreWhatLocal", whatLocalPictures: "moreWhatLocalPictures" } as const;
   return (
     <Card
       title={here ? t("titleLocal") : t("title")}
+      more={[
+        t(exact[sentence], { to: recipient, app: to.name }),
+        taught && !here && t("moreTaught"),
+        t("moreGuide"),
+        t("moreVoice"),
+        here ? t("moreClipy") : `${t("moreClipy")} ${t("moreTerms")}`,
+      ]}
       footer={
         agreed ? (
           <span className="mr-auto text-[13px] font-medium text-status-ok">{t("agreed")}</span>
@@ -478,19 +519,12 @@ function DataAgreement({
       }
     >
       {note && <p className="font-medium text-ink-text">{note}</p>}
-      <p>{t(dataSentence(to), { to: recipient, app: to.name })}</p>
-      {taught && !here && <p>{t("taught")}</p>}
-      <p>{t("guide")}</p>
-      <p>{t("voice")}</p>
-      <p>
-        {t("clipy")}
-        {here ? "" : ` ${t("terms")}`}
-      </p>
+      <p>{t(sentence, { name: to.name })}</p>
     </Card>
   );
 }
 
-/** What is downloaded, what it can do, and the button that agrees to it. */
+/** What the helper can do and the button that agrees to it; what is downloaded is behind the icon. */
 function Helper({ settings, onChanged }: { settings: ActSettingsDto; onChanged: (next: ActSettingsDto) => void }) {
   const t = useTranslations("desktop.settings.do.driver");
   const [progress, setProgress] = useState<ActInstallProgress | "starting" | null>(null);
@@ -527,6 +561,7 @@ function Helper({ settings, onChanged }: { settings: ActSettingsDto; onChanged: 
   return (
     <Card
       title={t("title")}
+      more={[t("moreWhat", { version: driver.version }), t("more")]}
       footer={
         driver.ready ? (
           <span className="mr-auto text-[13px] font-medium text-status-ok">{t("installed", { version: driver.version })}</span>
@@ -542,7 +577,6 @@ function Helper({ settings, onChanged }: { settings: ActSettingsDto; onChanged: 
         )
       }
     >
-      <p>{t("what", { version: driver.version })}</p>
       <p>{t("can")}</p>
       {error && <Notice tone="error">{error}</Notice>}
     </Card>
@@ -550,8 +584,8 @@ function Helper({ settings, onChanged }: { settings: ActSettingsDto; onChanged: 
 }
 
 /**
- * The model that picks a control on this Mac: what it is for, how large it is
- * and where it comes from, before the button that downloads it. Only on a Mac
+ * The model that picks a control on this Mac: what it is for, and its size on
+ * the button that downloads it. The rest is behind the icon. Only on a Mac
  * that can run it, in a build that has its libraries.
  */
 export function ControlModel({
@@ -601,6 +635,7 @@ export function ControlModel({
   return (
     <Card
       title={t("title")}
+      more={[t("moreChoice"), t("more"), t("moreFacts", { size }), t("moreLicence")]}
       footer={
         downloading ? (
           <>
@@ -627,11 +662,8 @@ export function ControlModel({
         )
       }
     >
-      <p>{t("choice")}</p>
-      <p>{t("what")}</p>
-      <p>{t("facts", { size })}</p>
       <p>
-        {t("licence")}{" "}
+        {t("what")}{" "}
         <button type="button" className="font-medium underline underline-offset-2" onClick={() => void open(CONTROL_MODEL_URL).catch(() => {})}>
           {t("about")}
         </button>

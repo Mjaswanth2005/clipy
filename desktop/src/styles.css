@@ -52,6 +52,49 @@ body,
   color: rgba(245, 245, 244, 0.4);
 }
 
+/* Scrollbars on Windows. WebView2 draws the classic 17px bar with arrow
+ * buttons, which ran over the recordings list in Settings (reported on beta
+ * 1.1.143). macOS overlays its bars and WebKitGTK follows the desktop's theme,
+ * so both are left alone.
+ *
+ * The thumb takes the text colour of the box it scrolls, so it shows on the
+ * light sheet and on the dark windows. `:where` keeps these below every rule
+ * that styles or hides one bar of its own. High contrast keeps the system's
+ * bar: there, a thumb drawn with a background would disappear. */
+@media (forced-colors: none) {
+  :where([data-os="windows"])::-webkit-scrollbar,
+  :where([data-os="windows"]) ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  :where([data-os="windows"])::-webkit-scrollbar-track,
+  :where([data-os="windows"]) ::-webkit-scrollbar-track,
+  :where([data-os="windows"])::-webkit-scrollbar-corner,
+  :where([data-os="windows"]) ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  :where([data-os="windows"])::-webkit-scrollbar-thumb,
+  :where([data-os="windows"]) ::-webkit-scrollbar-thumb {
+    min-height: 32px;
+    min-width: 32px;
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.7);
+    background: color-mix(in srgb, currentColor 48%, transparent);
+    background-clip: padding-box;
+  }
+
+  :where([data-os="windows"])::-webkit-scrollbar-thumb:hover,
+  :where([data-os="windows"]) ::-webkit-scrollbar-thumb:hover,
+  :where([data-os="windows"])::-webkit-scrollbar-thumb:active,
+  :where([data-os="windows"]) ::-webkit-scrollbar-thumb:active {
+    background: color-mix(in srgb, currentColor 68%, transparent);
+    background-clip: padding-box;
+  }
+}
+
 @keyframes countdown-pop {
   0% {
     opacity: 0;
@@ -1006,6 +1049,24 @@ body,
   line-height: 28px;
   color: #fff;
   outline: none;
+}
+
+textarea.act-input {
+  display: block;
+  resize: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* Several lines, as a script has. */
+textarea.act-script {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
 }
 
 .act-input::placeholder {
@@ -7347,6 +7408,7 @@ a.cursor-target-zone {
 }
 .hud-swatch:hover { transform: scale(1.08); }
 .hud-swatch-active { box-shadow: 0 0 0 2px #2a2b31, 0 0 0 4px #ffffff; }
+.hud-swatch-any { background: conic-gradient(#ff3b30, #ffcc00, #34c759, #0a84ff, #af52de, #ff3b30); }
 .hud-wedge-track { min-height: 210px; }
 .hud-wedge {
   position: absolute;

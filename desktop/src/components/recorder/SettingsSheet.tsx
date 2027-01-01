@@ -24,6 +24,9 @@ import LocalModePanel from "../LocalModePanel";
 import { PlanRow } from "../UpgradePrompt";
 import { LOCAL_EDITION } from "../../lib/edition";
 import { LocalPreferences } from "../../edition-local/LocalPreferences";
+import { cameraBackgroundsSupported } from "../../lib/cameraEffects";
+import { useCameraEffects } from "../../lib/useCameraEffects";
+import { CameraBackgrounds, CameraFrames } from "./CameraEffectsControls";
 import { CameraLookRows } from "./CameraLookRows";
 import { CameraViewRows } from "./CameraViewRows";
 import { Avatar } from "./AccountMenu";
@@ -37,7 +40,7 @@ import { TranscriptionTab } from "./TranscriptionTab";
 import { WindowCaptureChoice } from "./WindowCaptureChoice";
 import { useClipboardHistorySetting } from "./useClipboardHistorySetting";
 import { RecordingsLocationRow } from "../RecordingsLocation";
-import { Badge, Icon, InlineSelect, PrimaryButton, SectionTitle, SettingRow, Switch, tabKeyTarget, type IconName } from "./ui";
+import { Badge, Icon, InlineSelect, Notice, PrimaryButton, SectionTitle, SettingRow, Switch, tabKeyTarget, type IconName } from "./ui";
 
 export type SettingsTab = "enhance" | "video" | "transcription" | "show" | "clipboard" | "preferences" | "do" | "shortcuts" | "advanced" | "report";
 
@@ -84,6 +87,9 @@ export interface UpdateCheckView {
   message?: string;
 }
 
+/** A small button at the end of, or under, a row. */
+const ROW_BUTTON = "rounded-lg bg-row px-2.5 py-1 text-[12px] font-medium text-ink-text hover:bg-row-hover";
+
 /** An action's error, without the "Error: " a rejection carries. */
 function errorText(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
@@ -104,6 +110,8 @@ export interface SettingsSheetProps {
   user: DesktopUser | null;
   version: string | null;
   // Enhance
+  /** The camera bubble is up, so a background shows on it straight away. */
+  cameraOn: boolean;
   cameraLook: CameraLookDto;
   onCameraLook: (look: CameraLookDto) => void;
   // Video & audio
@@ -172,6 +180,7 @@ export interface SettingsSheetProps {
  */
 export function SettingsSheet(p: SettingsSheetProps) {
   const t = useTranslations("desktop.settings");
+  const tWindow = useTranslations("desktop.windowCapture");
   const language = useLanguageChoice();
   const panelId = useId();
   const [ownTab, setOwnTab] = useState<SettingsTab>(settingsTabOrDefault(p.initialTab));
@@ -282,11 +291,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               }
             />
             <CameraLookRows look={p.cameraLook} onChange={(look) => act(() => p.onCameraLook(look))} />
-            <SettingRow
-              icon="effects"
-              title={t("cameraEffects.title")}
-              subtitle={t("cameraEffects.subtitle")}
-            />
+            {cameraBackgroundsSupported && <CameraEffectsRows cameraOn={p.cameraOn} />}
           </div>
         )}
 
@@ -317,6 +322,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               <SettingRow
                 title={t("windowRecording.title")}
                 subtitle={t("windowRecording.subtitle")}
+                more={(["window", "area"] as const).map((mode) => `${tWindow(`${mode}.title`)}: ${tWindow(`${mode}.more`)}`)}
               >
                 <WindowCaptureChoice value={p.videoOptions.windowCapture} onChange={p.onWindowCapture} />
               </SettingRow>
@@ -344,6 +350,16 @@ export function SettingsSheet(p: SettingsSheetProps) {
               onShape={p.onWebcamShape}
               onSize={p.onWebcamSize}
             />
+            {cameraBackgroundsSupported && (
+              <SettingRow
+                title={t("cameraEffects.title")}
+                trailing={
+                  <button type="button" onClick={() => setTab("enhance")} className={ROW_BUTTON}>
+                    {t("cameraEffects.change")}
+                  </button>
+                }
+              />
+            )}
             <SettingRow
               title={t("flip.title")}
               subtitle={t("flip.subtitle")}
@@ -415,7 +431,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               title={t("setup.title")}
               subtitle={t("setup.subtitle", { os: osName })}
             >
-              <button type="button" onClick={() => act(p.onSetupGuide)} className="rounded-lg bg-row px-2.5 py-1 text-[12px] font-medium text-ink-text hover:bg-row-hover">
+              <button type="button" onClick={() => act(p.onSetupGuide)} className={ROW_BUTTON}>
                 {t("setup.open")}
               </button>
             </SettingRow>
@@ -590,8 +606,8 @@ export function SettingsSheet(p: SettingsSheetProps) {
                 retentionDays === null
                   ? undefined
                   : retentionDays === 0
-                    ? t(LOCAL_EDITION ? "localEditionInfoNever" : "localInfoNever", { device: deviceName })
-                    : t(LOCAL_EDITION ? "localEditionInfo" : "localInfo", { device: deviceName, days: retentionDays })
+                    ? t(LOCAL_EDITION ? "moreLocalEditionInfoNever" : "moreLocalInfoNever", { device: deviceName })
+                    : t(LOCAL_EDITION ? "moreLocalEditionInfo" : "moreLocalInfo", { device: deviceName, days: retentionDays })
               }
             >
               {t("sections.recordingsOnDevice", { device: deviceName })}
@@ -757,6 +773,33 @@ function SettingsWindowLayout({
         </div>
       </section>
     </main>
+  );
+}
+
+/** The camera background and frame, the same controls as the recorder's Effects. */
+function CameraEffectsRows({ cameraOn }: { cameraOn: boolean }) {
+  const t = useTranslations("desktop.settings");
+  const tEffects = useTranslations("desktop.effects");
+  const control = useCameraEffects();
+  return (
+    <>
+      <SettingRow
+        icon="effects"
+        title={t("cameraBackground.title")}
+        subtitle={cameraOn ? t("cameraBackground.subtitle") : tEffects("cameraOff")}
+        more={tEffects("cutOutNote", { device: deviceName })}
+      >
+        {control.error && <Notice tone="error">{control.error}</Notice>}
+        <CameraBackgrounds control={control} wide />
+      </SettingRow>
+      <SettingRow
+        icon="camera"
+        title={t("cameraFrame.title")}
+        subtitle={control.effects.background === "original" ? tEffects("pickBackgroundFirst") : t("cameraFrame.subtitle")}
+      >
+        <CameraFrames control={control} wide />
+      </SettingRow>
+    </>
   );
 }
 

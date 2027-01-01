@@ -1,5 +1,5 @@
 //! Clipboard history: remembers the text and images the user copies and opens
-//! a picker (⇧⌘V on macOS, Ctrl+Shift+V on Windows, rebindable under
+//! a picker (⇧⌘V on macOS, Ctrl+Shift+V on Windows, Ctrl+Alt+V on Linux, rebindable under
 //! Shortcuts) that pastes an older item into the app they were in. Modeled on
 //! ClipBook.
 //!
@@ -1690,7 +1690,7 @@ pub async fn paste_clipboard_entry(app: AppHandle, id: u64) -> Result<PasteOutco
         }
         // Clipy is already frontmost; give the field a beat to take focus.
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let pasted = platform::post_paste();
+        let pasted = press_paste(&app).await;
         if !pasted {
             notify_copied_only(&app);
         }
@@ -1719,7 +1719,7 @@ pub async fn paste_clipboard_entry(app: AppHandle, id: u64) -> Result<PasteOutco
     }
     // A beat for the app to make its text field key again.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let pasted = platform::post_paste();
+    let pasted = press_paste(&app).await;
     if !pasted {
         notify_copied_only(&app);
     }
@@ -1995,14 +1995,42 @@ pub(crate) async fn paste_text_reporting(
     }
     wait_for_modifiers_up().await;
     crate::clipboard_swap::paste_key_next();
-    report.keystroke_sent = platform::post_paste();
+    report.keystroke_sent = press_paste(app).await;
     report
+}
+
+/// Presses the paste key in the frontmost app.
+#[cfg(not(target_os = "linux"))]
+async fn press_paste(_app: &AppHandle) -> bool {
+    platform::post_paste()
+}
+
+/// Presses the paste key in the frontmost app. A terminal gets Ctrl+Shift+V,
+/// and a shortcut of Clipy's set to those keys would catch it first and open
+/// the clipboard history instead, so Clipy lets go of them for the press.
+#[cfg(target_os = "linux")]
+async fn press_paste(app: &AppHandle) -> bool {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt as _;
+    let ours = crate::commands::parse_hotkey("Control+Shift+KeyV")
+        .filter(|keys| crate::recorder_actions::let_go(app, *keys));
+    let pressed = platform::post_paste();
+    if let Some(keys) = ours {
+        // The press is on its way through the X server.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Err(err) = app.global_shortcut().register(keys) {
+            tracing::warn!("Ctrl+Shift+V could not be taken back after a paste: {err}");
+        }
+    }
+    pressed
 }
 
 /// How long an app brought back to the front gets before ⌘V.
 const ACTIVATION_SETTLE: Duration = Duration::from_millis(180);
 /// How long a paste waits for Shift, Control, Option or Command to be let go.
 const MODIFIER_WAIT: Duration = Duration::from_millis(1500);
+/// And for the Windows key, which a talk key can hold (`TalkKey::ControlWin`):
+/// Ctrl+V beside it opens Windows' sound settings instead of pasting.
+const WINDOWS_KEY_WAIT: Duration = Duration::from_secs(10);
 
 /// Activates `target` and waits until it is frontmost. Falls back to
 /// Accessibility on macOS, where an app that is not itself active can have
@@ -2036,10 +2064,11 @@ async fn bring_to_front(target: PasteTarget) -> bool {
 /// read as ⌃⌘V or ⌥⌘V while the user still holds Control to point or the
 /// talk key.
 async fn wait_for_modifiers_up() {
-    let deadline = std::time::Instant::now() + MODIFIER_WAIT;
+    let started = std::time::Instant::now();
     let mut waited = false;
     while talk_focus::modifiers_held() {
-        if std::time::Instant::now() >= deadline {
+        let wait = if talk_focus::windows_key_held() { WINDOWS_KEY_WAIT } else { MODIFIER_WAIT };
+        if started.elapsed() >= wait {
             tracing::info!("pasting with a modifier key still held");
             return;
         }
@@ -2116,6 +2145,10 @@ mod talk_focus {
         // SAFETY: no arguments; reads the HID modifier state.
         unsafe { clipy_paste_modifiers_held() != 0 }
     }
+
+    pub fn windows_key_held() -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2133,17 +2166,31 @@ mod talk_focus {
 
     #[cfg(target_os = "windows")]
     pub fn modifiers_held() -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-        };
-        [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+        windows_key_held() || any_held(&[VK_SHIFT, VK_CONTROL, VK_MENU])
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn windows_key_held() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+        any_held(&[VK_LWIN, VK_RWIN])
+    }
+
+    #[cfg(target_os = "windows")]
+    fn any_held(keys: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY]) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        keys.iter()
             // SAFETY: reads one key's state.
             .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
     }
 
     #[cfg(not(target_os = "windows"))]
     pub fn modifiers_held() -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn windows_key_held() -> bool {
         false
     }
 }

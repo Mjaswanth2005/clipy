@@ -139,6 +139,7 @@ import { ModelDownloadNotice } from "../components/ModelDownloadNotice";
 import { DiskSpaceNotice } from "../components/RecordingsLocation";
 import { MeetingOfferBanner } from "../components/MeetingOfferBanner";
 import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, showLocalLibrary, showSettingsWindow, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
+import { useDesktopSession } from "../lib/desktopSession";
 import { hotkeyKeycaps } from "../lib/hotkey";
 import { recoveryErrorMessage } from "../lib/recoveryError";
 import { EffectsSheet } from "../components/recorder/EffectsSheet";
@@ -149,6 +150,7 @@ import { showRecorderFromWhatsNew } from "../lib/whatsNew";
 import { useSettingsWindowHost, type SettingsHostProps } from "../components/recorder/settingsRemote";
 import { AccountMenu } from "../components/recorder/AccountMenu";
 import { isWindowOnlyCapture, windowOnlyCameraNote, windowSourceHint, windowSourceNote } from "../lib/windowCapture";
+import { localStageLabel } from "../lib/localStage";
 import { useDesktopT, type DesktopT } from "../lib/messages";
 import { DeviceRow, Icon, Menu, PrimaryButton, Row, ScreenHeader, type MenuItem, SectionTitle } from "../components/recorder/ui";
 import { APP_NAME, LOCAL_EDITION, LOCAL_PROJECT_URL } from "../lib/edition";
@@ -172,32 +174,6 @@ const POPOVER_MAX_AUTHORED_HEIGHT = 760;
 const POPOVER_BASE_WINDOW_HEIGHT = 503;
 
 const LOCAL_ACTIVE_STAGES = new Set(["recording", "transcribing", "selecting", "extracting"]);
-
-function localStageLabel(status: LocalRecordingProgressDto, t: DesktopT): string {
-  switch (status.stage) {
-    case "recording":
-      return t("home.localStage.recording");
-    case "transcribing":
-      return byPlatform({
-        mac: t("home.localStage.transcribingMac"),
-        windows: t("home.localStage.transcribingWindows"),
-        // Linux transcribes with the downloaded model, on the machine.
-        linux: t("home.localStage.transcribingOnDevice", { device: deviceName }),
-      });
-    case "selecting":
-      return t("home.localStage.selecting");
-    case "extracting":
-      return t("home.localStage.extracting");
-    case "ready":
-      // The copy is the part the user cannot see happen, so the line says it
-      // happened only when it did.
-      return status.arec_copied ? t("home.localStage.readyCopied") : t("home.localStage.ready");
-    case "failed":
-      return status.message || t("home.localStage.failed");
-    default:
-      return status.message;
-  }
-}
 
 function thumbnailKey(source: { type: "display" | "window"; id: number }): string {
   return `${source.type}:${source.id}`;
@@ -514,7 +490,12 @@ const sourceChoiceLabel = (choice: SourceChoice, t: DesktopT): string => t(`home
 // Source menu: the row switches mode, the hover-revealed "Select" opens
 // that mode's chooser (desktop thumbnails, the hover window picker, or the
 // drawing overlay). Camera only has nothing to choose.
-const sourceChoiceItems = (windowCapture: VideoOptionsDto["windowCapture"], t: DesktopT): MenuItem<SourceChoice>[] => [
+// On Wayland the desktop's own dialog picks a screen or a window, and there is
+// no recording part of a screen, so one row stands for all three.
+const sourceChoiceItems = (windowCapture: VideoOptionsDto["windowCapture"], onWayland: boolean, t: DesktopT): MenuItem<SourceChoice>[] => onWayland ? [
+  { value: "display", label: t("home.source.wayland"), hint: t("native.sources.chooseInSystemDialogLinux"), icon: "monitor" },
+  { value: "camera", label: sourceChoiceLabel("camera", t), icon: "camera", more: true },
+] : [
   { value: "display", label: sourceChoiceLabel("display", t), hint: t("home.source.displayHint"), icon: "monitor", action: t("home.source.select") },
   // The break is deliberate. Unbroken, this hint sat right at the wrap point:
   // a scrollbar appearing while the popover refit itself pushed "window" onto
@@ -981,6 +962,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
   // (see `shouldShowSourceHighlight`): the border is always-on-top, so a
   // popover buried behind another app must not keep it painted.
   const [panelFocused, setPanelFocused] = useState(false);
+  const onWayland = useDesktopSession() === "wayland";
   // Re-read the plan whenever the panel comes back, so someone returning from
   // checkout loses the upgrade prompt without restarting the app.
   useEffect(() => {
@@ -1747,7 +1729,9 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowOnly, webcamOn, webcamBusy, startingRecording, state.phase, panelVisible, pickerOpen, cameraOnly]);
 
-  const highlightVisible = !cameraOnly && shouldShowSourceHighlight({
+  // On Wayland the screen or window is picked in the desktop's own dialog at
+  // the start, so there is nothing to outline yet.
+  const highlightVisible = !cameraOnly && !onWayland && shouldShowSourceHighlight({
     pickerOpen,
     panelFocused,
     armed: highlightArmed,
@@ -2734,6 +2718,12 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
   const windows = sources?.windows ?? [];
   const [rowMenu, setRowMenu] = useState<"source" | "camera" | "mic" | "localInfo" | null>(null);
   const sourceChoice: SourceChoice = cameraOnly ? "camera" : sourceTab;
+  // A window or an area saved on X11 cannot be recorded on Wayland.
+  useEffect(() => {
+    if (!onWayland || sourceTab === "display") return;
+    setSourceTab("display");
+    setPendingSelection(sources ? fallbackSourceForTab("display", sources) : null);
+  }, [onWayland, setSourceTab, sourceTab, sources]);
   const cameraShown = webcamOn && !windowOnly;
   const cameraLabel = !cameraOnly && !cameraShown
     ? t("home.camera.off")
@@ -2918,6 +2908,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
           await updateShowRecordingControls(enabled);
           setAppSettings((prev) => (prev ? { ...prev, showRecordingControls: enabled } : prev));
         },
+        cameraOn: webcamOn || (cameraOnly && panelVisible),
         cameraLook: cameraLook,
         onCameraLook: (look) => changeCameraLook(look),
         webcamLayout: webcamLayout,
@@ -3466,14 +3457,14 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
             <div className="relative">
               <Row
                 icon={sourceChoice === "camera" ? "camera" : sourceChoice === "window" ? "window" : sourceChoice === "area" ? "region" : "monitor"}
-                label={sourceChoiceLabel(sourceChoice, t)}
+                label={onWayland && sourceChoice !== "camera" ? t("home.source.wayland") : sourceChoiceLabel(sourceChoice, t)}
                 onClick={() => setRowMenu("source")}
                 trailing={<Icon name="chevronDown" size={20} className="text-ink-secondary" />}
               />
               <Menu<SourceChoice>
                 open={rowMenu === "source"}
                 onClose={() => setRowMenu(null)}
-                items={sourceChoiceItems(videoOptions.windowCapture, t)}
+                items={sourceChoiceItems(videoOptions.windowCapture, onWayland, t)}
                 value={sourceChoice}
                 onSelect={(choice) => void chooseSource(choice)}
                 onAction={(choice) => void chooseSource(choice, true)}
@@ -3483,7 +3474,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
             {sourceChoice !== "camera" && (
               <div className="flex items-center gap-2 px-1">
                 <p className="min-w-0 flex-1 truncate text-[12px] text-ink-secondary">
-                  {windowSelecting ? t("home.hoverWindow") : loadingSources && !sources ? t("home.loadingSources") : sourceSummary(sourceTab, pendingSelection, sources, t)}
+                  {windowSelecting ? t("home.hoverWindow") : loadingSources && !sources ? t("home.loadingSources") : onWayland ? t("native.sources.chooseInSystemDialogLinux") : sourceSummary(sourceTab, pendingSelection, sources, t)}
                 </p>
                 {!windowSelecting && (sourceTab !== "display" || displays.length > 1) && (
                   <button type="button" onClick={() => openSourceChooser(sourceTab)} className="shrink-0 text-[12px] font-medium text-sheet-link hover:underline">
@@ -3625,10 +3616,10 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
                   />
                 )}
                 <p
-                  className={`min-w-0 flex-1 text-[12px] ${localJob.stage === "failed" ? "line-clamp-2 break-words text-flash-600" : "truncate text-ink-secondary"}`}
+                  className={`line-clamp-2 min-w-0 flex-1 break-words text-[12px] ${localJob.stage === "failed" ? "text-flash-600" : "text-ink-secondary"}`}
                   title={localJob.message}
                 >
-                  {localStageLabel(localJob, t)}
+                  {localStageLabel(localJob, t, deviceName)}
                 </p>
                 {localJob.stage === "ready" && (
                   <span className="flex shrink-0 flex-wrap items-center justify-end gap-x-2.5 text-[12px]">

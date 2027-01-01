@@ -11,8 +11,8 @@ import {
   type TalkKey,
 } from "../lib/bridge";
 import { useDesktopT, type DesktopT } from "../lib/messages";
-import { formatHotkey, isCombination } from "../lib/hotkey";
-import { deviceName, isMacOS } from "../lib/platform";
+import { formatHotkey, isCombination, pairKeycaps } from "../lib/hotkey";
+import { byPlatform, deviceName, isMacOS } from "../lib/platform";
 import { Icon } from "./recorder/ui";
 
 /** Taller items fold to this many lines until "Show more". */
@@ -34,7 +34,8 @@ function ago(ms: number, now: number): Elapsed {
 function keyName(key: TalkKey, t: DesktopT): string {
   // Windows and Linux keyboards say "Ctrl"; only the Mac draws ⌃.
   if (!isMacOS && WINDOWS_KEYS.includes(key)) return t(`shortcuts.talk.keysWindows.${key}`);
-  return NAMED_KEYS.includes(key) ? t(`shortcuts.talk.keys.${key}`) : isCombination(key) ? formatHotkey(key) : key.toUpperCase();
+  if (NAMED_KEYS.includes(key)) return t(`shortcuts.talk.keys.${key}`);
+  return isCombination(key) ? formatHotkey(key) : (pairKeycaps(key)?.join("+") ?? key.toUpperCase());
 }
 
 /**
@@ -44,7 +45,7 @@ function keyName(key: TalkKey, t: DesktopT): string {
 export function TranscribePanel({ onLayoutChange }: { onLayoutChange?: () => void }) {
   const t = useDesktopT();
   const [items, setItems] = useState<DictationDto[] | null>(null);
-  const [dictateKey, setDictateKey] = useState<TalkKey>(isMacOS ? "fn" : "right_control");
+  const [dictateKey, setDictateKey] = useState<TalkKey>(() => byPlatform<TalkKey>({ mac: "fn", windows: "ctrl_win", linux: "right_control" }));
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [confirmClear, setConfirmClear] = useState(false);

@@ -14,7 +14,7 @@ const TRIES: u32 = 3;
 const NO_DIALOG: &str = "The window it happens in is not open.";
 
 /// Where the step before this one was done: the title then, and now.
-struct Was {
+pub(super) struct Was {
     saved: String,
     here: String,
 }
@@ -46,7 +46,7 @@ impl Run {
     }
 
     /// One step. The inner error says why it cannot be done as it was.
-    async fn again(
+    pub(super) async fn again(
         &mut self,
         step: &SavedStep,
         was: &mut Option<Was>,
@@ -74,7 +74,8 @@ impl Run {
                         return self.is_typed(step).await;
                     }
                     if self.said_no.len() > no {
-                        return Err(End::Finished(Outcome::Stopped, "Not done.".into()));
+                        let summary = format!("Not done: {}. It needs your yes.", step.label());
+                        return Err(End::Finished(Outcome::Stopped, summary));
                     }
                     if self.refused > refused {
                         let summary = "Only you should do that.";

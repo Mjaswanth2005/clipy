@@ -44,10 +44,12 @@ pub(crate) struct History {
     since_full: u32,
     /// The planner looks at pictures. Without, none is sent or spoken of.
     pictures: bool,
+    /// It gets none until it asks, or the words say too little.
+    words_first: bool,
 }
 
 impl History {
-    pub fn new(task: &str, before: &[Before], pictures: bool) -> History {
+    pub fn new(task: &str, before: &[Before], pictures: bool, words_first: bool) -> History {
         History {
             taught: String::new(),
             guide: String::new(),
@@ -57,7 +59,19 @@ impl History {
             last: None,
             since_full: 0,
             pictures,
+            words_first,
         }
+    }
+
+    /// A picture goes along from now on, first one of the whole window. False:
+    /// that was so already, or this planner looks at none.
+    pub fn with_pictures(&mut self) -> bool {
+        let new = self.pictures && self.words_first;
+        if new {
+            self.words_first = false;
+            self.since_full = FULL_EVERY;
+        }
+        new
     }
 
     /// What the person taught (`teach::told`). It comes first.
@@ -113,6 +127,9 @@ impl History {
                 "The window was read {ms} ms after your last command was finished. {changed}\n"
             );
         }
+        if look.says_little() {
+            self.with_pictures();
+        }
         let changes = match &self.last {
             Some(old) if self.since_full < FULL_EVERY => look.changes_since(old),
             _ => None,
@@ -145,7 +162,7 @@ impl History {
                 self.part(look, &mut head)
             }
         }
-        .filter(|_| self.pictures);
+        .filter(|_| self.pictures && !self.words_first);
         if full && image.is_some() {
             head += "The picture shows the whole window.\n";
         }
@@ -176,7 +193,7 @@ impl History {
 
     /// A picture of what changed, with where it belongs.
     fn part(&self, look: &Look, head: &mut String) -> Option<Vec<u8>> {
-        if !self.pictures {
+        if !self.pictures || self.words_first {
             return None;
         }
         let new = &look.shot.as_ref()?.pixels;
@@ -266,6 +283,7 @@ fn told(before: &[Before]) -> String {
             Some(Outcome::Question) => "it ended with this question to the person",
             Some(Outcome::Limit) => "it stopped at a limit",
             Some(Outcome::Stopped) => "the person stopped it",
+            Some(Outcome::SomeFailed) => "ran to its end, and not every step passed",
             Some(Outcome::Lost) => {
                 "its steps were done as saved, up to one that did not fit any more"
             }
@@ -310,7 +328,7 @@ mod tests {
     #[test]
     fn sends_everything_then_only_changes() {
         let mut marks = Marks::default();
-        let mut h = History::new("press it", &[], true);
+        let mut h = History::new("press it", &[], true, false);
         let names = ["a", "b", "c", "d", "e"];
         let first = h.add(&look(&mut marks, &names, 0), None, &[]);
         assert_eq!(first.len(), 1);
@@ -357,7 +375,7 @@ mod tests {
                 summary: String::new(),
                 steps: Vec::new(),
             };
-            let mut h = History::new("press it", &[task("for the first")], true);
+            let mut h = History::new("press it", &[task("for the first")], true, false);
             h.taught("They taught: my mail is Gmail.\n");
             h.add(&look(&mut marks, &["a", "b", "c", "d", "e"], 0), None, &[]);
             h.answered("press #1");
@@ -381,7 +399,7 @@ mod tests {
     #[test]
     fn a_long_run_stays_bounded() {
         let mut marks = Marks::default();
-        let mut h = History::new("t", &[], true);
+        let mut h = History::new("t", &[], true, false);
         for i in 0..40 {
             let m = h.add(&look(&mut marks, &["a"], i % 30), None, &[]);
             assert!(m.len() <= 2 * (KEEP + FULL_EVERY as usize));
@@ -393,7 +411,7 @@ mod tests {
     #[test]
     fn without_pictures_none_is_sent_or_spoken_of() {
         let mut marks = Marks::default();
-        let mut h = History::new("press it", &[], false);
+        let mut h = History::new("press it", &[], false, false);
         h.add(&look(&mut marks, &["a", "b"], 0), None, &[]);
         h.answered("press #1");
         let messages = h.add(

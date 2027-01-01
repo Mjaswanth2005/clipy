@@ -1,0 +1,9 @@
+[package]
+name = "clipy-camera-matte"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Turns a rough person mask into a clean, steady cut-out and puts the person over a new background."
+publish = false
+
+[dependencies]

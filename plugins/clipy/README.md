@@ -1,8 +1,8 @@
 # Clipy: let Claude watch your screen recordings
 
-Some things are easier to show than to type. Record your screen with
-[Clipy](https://clipy.online) and talk it through, then give Claude the link.
-Claude reads what was said, sees what was shown, and gets to work.
+[Clipy](https://clipy.online) is an AI screen recorder. Some things are easier to
+show than to type: record your screen and talk it through, then give Claude the
+link. Claude reads what was said, sees what was shown, and gets to work.
 
 This plugin works in Claude chat, Cowork and Claude Code. It has two parts: the
 Clipy connector, and a skill that shows Claude how to use a recording well.
@@ -42,6 +42,11 @@ Sign in with the Clipy account that holds your recordings. No account yet? Clipy
 is free to start: 7-day free trial, no card needed.
 
 There is nothing to install on your computer, and no API key to paste.
+
+This folder is also an [Agent Plugin](https://agent-plugins.org/specification)
+(`plugin.json` and `mcp.json`), so other agents that read that format can install
+it. Sign in to Clipy there the way that app signs in to MCP servers. In Hermes,
+that is `hermes mcp login clipy`.
 
 ## Privacy
 

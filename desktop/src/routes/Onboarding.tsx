@@ -33,7 +33,6 @@ import {
   probeScreenCaptureStrict,
   relaunchIntoSetup,
   setLaunchAtLogin,
-  getDesktopSession,
   type DesktopSessionKind,
   startModelAutoDownload,
   getModelAutoDownload,
@@ -43,6 +42,7 @@ import {
   cancelTranscriptionModelDownload,
   onModelAutoDownload,
   onTranscriptionModelProgress,
+  type ClipyTranscriptionDto,
   type ModelAutoDownloadDto,
   type AuthStateDto,
   type DesktopPermission,
@@ -50,6 +50,7 @@ import {
   type LoginItemStatus,
   type PermissionStatus,
 } from "../lib/bridge";
+import { useDesktopSession, useShortcutReach } from "../lib/desktopSession";
 import { hotkeyKeycaps } from "../lib/hotkey";
 import { useDesktopT, type DesktopT } from "../lib/messages";
 import { byPlatform, deviceName, hostPlatform, isLinux, isMacOS, isWindows } from "../lib/platform";
@@ -879,22 +880,28 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
   const [status, setStatus] = useState<ModelAutoDownloadDto | null>(null);
   const [fraction, setFraction] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Whether Clipy cloud transcribes meanwhile: someone starting out uses it
-  // until the model is in (`local::settings::clipy_transcription_on`).
+  // Whether Clipy cloud transcribes (`local::settings::clipy_transcription_on`)
+  // and whether it stays, with the model as its fallback, as on a new install.
+  // Otherwise it transcribes only until the model is in.
   const [cloud, setCloud] = useState(false);
+  const [stays, setStays] = useState(false);
+  const showClipy = useCallback((clipy: ClipyTranscriptionDto) => {
+    setCloud(clipy.supported && clipy.on);
+    setStays(clipy.supported && clipy.on && clipy.stays === true);
+  }, []);
   const refresh = useCallback(() => {
     getModelAutoDownload()
       .then(setStatus)
       .catch(() => {});
     getClipyTranscription()
-      .then((clipy) => setCloud(clipy.supported && clipy.on))
+      .then(showClipy)
       .catch(() => {});
-  }, []);
+  }, [showClipy]);
   useEffect(() => {
     let disposed = false;
     const offs: Array<() => void> = [];
     getClipyTranscription()
-      .then((clipy) => !disposed && setCloud(clipy.supported && clipy.on))
+      .then((clipy) => !disposed && showClipy(clipy))
       .catch(() => {});
     startModelAutoDownload()
       .then((s) => !disposed && setStatus(s))
@@ -919,7 +926,7 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
       disposed = true;
       offs.forEach((off) => off());
     };
-  }, [refresh]);
+  }, [refresh, showClipy]);
 
   const decline = (useApple: boolean) => {
     setError(null);
@@ -953,10 +960,11 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
       </PrimaryButton>
     </>
   );
+  const title = t(stays ? "onboarding.transcription.titleCloud" : "onboarding.transcription.title");
   if (status && (!status.supported || !model)) {
     return (
-      <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={t("onboarding.transcription.title")} footer={footer}>
-        <p>{t("onboarding.transcription.bodyApple")}</p>
+      <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={title} footer={footer}>
+        <p>{t(stays ? "onboarding.transcription.bodyCloudOnly" : "onboarding.transcription.bodyApple")}</p>
       </StepLayout>
     );
   }
@@ -971,6 +979,7 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
   );
   let line: string;
   if (!status || !model) line = t("onboarding.transcription.starting");
+  else if (stays && status.installed) line = t("onboarding.transcription.readyCloud");
   else if (usingIt) line = t("onboarding.transcription.ready", { model: model.label });
   else if (status.installed) line = t("onboarding.transcription.downloaded");
   else if (downloading) line = t("onboarding.transcription.downloading", { percent });
@@ -981,8 +990,9 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
   else if (status.state === "waiting") line = t("onboarding.transcription.waitingRetry");
   else if (status.gaveUp) line = t("onboarding.transcription.gaveUp");
   else if (turnedDown)
-    line =
-      status.engine === "apple"
+    line = stays
+      ? t("onboarding.transcription.declinedCloud", { model: model.label })
+      : status.engine === "apple"
         ? t("onboarding.transcription.declined", { model: model.label })
         : t("onboarding.transcription.otherChosen");
   else line = t("onboarding.transcription.starting");
@@ -1001,10 +1011,10 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
   const manualRunning = downloading && status?.state !== "downloading";
 
   return (
-    <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={t("onboarding.transcription.title")} footer={footer}>
+    <StepLayout eyebrow={t("onboarding.transcription.eyebrow")} title={title} footer={footer}>
       <p>
         {model
-          ? t("onboarding.transcription.body", { model: model.label, size: megabytes(model.sizeBytes) })
+          ? t(stays ? "onboarding.transcription.bodyCloud" : "onboarding.transcription.body", { model: model.label, size: megabytes(model.sizeBytes) })
           : t("onboarding.transcription.bodyApple")}
       </p>
       {model && (
@@ -1045,9 +1055,9 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
               <div className="h-full rounded-full bg-flash-500 transition-[width] duration-300" style={{ width: `${Math.max(2, percent)}%` }} />
             </div>
           )}
-          {offerCancel && cloud ? (
-            // Someone starting out: Clipy cloud until the model is in, then
-            // the model, once, by itself.
+          {stays ? null : offerCancel && cloud ? (
+            // An install from before Clipy cloud stayed: Clipy cloud until
+            // the model is in, then the model, once, by itself.
             <p className="mt-2 text-[12px] leading-snug text-ink-secondary">
               {t("onboarding.transcription.meanwhileCloud")}
             </p>
@@ -1061,12 +1071,13 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
           )}
         </div>
       )}
-      {model && offerCancel && (
+      {stays && <p className="mt-3 text-[12px] leading-snug text-ink-secondary">{t("onboarding.transcription.keepOnMac")}</p>}
+      {(stays || (model && offerCancel)) && (
         <button
           type="button"
           onClick={() => {
             // Also stop a Download now still running: Apple means Apple.
-            if (manualRunning) void cancelTranscriptionModelDownload(model.id);
+            if (model && manualRunning) void cancelTranscriptionModelDownload(model.id);
             decline(true);
           }}
           className="mt-2 text-[12px] font-medium text-ink-secondary underline-offset-2 hover:text-ink-text hover:underline"
@@ -1077,20 +1088,6 @@ function TranscriptionStep({ onBack, onNext }: { onBack: () => void; onNext: () 
       {error && <p className="mt-2 text-[12px] text-flash-600">{error}</p>}
     </StepLayout>
   );
-}
-
-/** Linux only: which session Clipy runs in, read once. */
-function useDesktopSession(): DesktopSessionKind | null {
-  const [session, setSession] = useState<DesktopSessionKind | null>(null);
-  useEffect(() => {
-    if (!isLinux) return;
-    let active = true;
-    void getDesktopSession().then((kind) => active && setSession(kind));
-    return () => {
-      active = false;
-    };
-  }, []);
-  return session;
 }
 
 /**
@@ -1169,7 +1166,9 @@ function FindStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }
       .then((settings) => settings?.hotkey && setHotkey(settings.hotkey))
       .catch(() => {});
   }, []);
-  const keys = hotkeyKeycaps(hotkey);
+  // Not promised where the desktop keeps every shortcut to itself (Wayland).
+  const reach = useShortcutReach();
+  const keys = reach === null || reach === "none" ? [] : hotkeyKeycaps(hotkey);
   return (
     <StepLayout
       visual={byPlatform({ mac: <MenuBarVisual />, windows: <TrayVisual />, linux: <LinuxTrayVisual /> })}

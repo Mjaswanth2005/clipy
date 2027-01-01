@@ -37,6 +37,13 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=12.3")
             .compile("clipy_permission_guide");
+        // Window dragging on macOS 27 (window_drag.rs).
+        println!("cargo:rerun-if-changed=src/window_drag_mac.m");
+        cc::Build::new()
+            .file("src/window_drag_mac.m")
+            .flag("-fobjc-arc")
+            .flag("-mmacosx-version-min=12.3")
+            .compile("clipy_window_drag");
         println!("cargo:rerun-if-changed=src/camera_effects.m");
         cc::Build::new()
             .file("src/camera_effects.m")

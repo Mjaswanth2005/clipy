@@ -7,7 +7,8 @@
 //! or turning pictures on, asks again before anything is sent there.
 
 use clipy_local_act::{Mode, PlannerConfig};
-use clipy_local_edition::settings::{moment_provider, KeyFile, ModelPreset, MomentProvider, StoredModel};
+use clipy_local_edition::disclosure::Recipient;
+use clipy_local_edition::settings::{moment_provider, KeyFile, ModelKey, ModelPreset, MomentProvider, StoredModel};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
@@ -27,6 +28,9 @@ pub(crate) enum Brain {
     Provider,
     /// A model on this computer (Ollama or LM Studio).
     Local,
+    /// DeepSeek over OpenRouter, to try (`act/deepseek.rs`). Never stored: a
+    /// version without it could not read the settings. See [`Stored::decides`].
+    DeepSeek,
 }
 
 /// Which app runs the model on this computer.
@@ -62,8 +66,24 @@ pub(crate) struct Stored {
     pub pictures: bool,
     /// Do not record runs. Off by default: a run is recorded.
     pub skip_recording: bool,
+    /// Ask about every step that is not plainly harmless, not only about what
+    /// costs money, is gone for good or reaches others. Off by default: Auto.
+    pub ask_more: bool,
+    /// Send the result of every test script to its page on Clipy. Off by
+    /// default: the person does it on the card.
+    pub send_results: bool,
     pub local_app: LocalApp,
     pub local_model: String,
+    /// The model for `claude` and the one for `codex`. None: the quick one
+    /// that the engine picks.
+    pub claude_model: Option<String>,
+    pub codex_model: Option<String>,
+    /// Codex's standard speed, for less of the plan. Off by default.
+    pub codex_slower: bool,
+    /// DeepSeek decides in place of `brain`, and its key is kept
+    /// (`act/deepseek.rs`).
+    pub deepseek: bool,
+    pub deepseek_key: bool,
     /// The destinations agreed to ([`Destination::agreement`]).
     pub agreed: Vec<String>,
     /// What the person taught it (`act/teach.rs`).
@@ -80,6 +100,15 @@ impl Stored {
             Mode::Background
         } else {
             self.mode
+        }
+    }
+
+    /// Who decides the next step.
+    pub(crate) fn decides(&self) -> Brain {
+        if self.deepseek {
+            Brain::DeepSeek
+        } else {
+            self.brain
         }
     }
 
@@ -151,6 +180,17 @@ impl Destination {
         }
     }
 
+    /// For a recording's record of where its data went. `None`: it stays here.
+    pub(crate) fn recipient(&self) -> Option<Recipient> {
+        let (name, host) = match self.kind {
+            DestinationKind::ClaudePlan => ("Anthropic", "Claude Code, on your own plan"),
+            DestinationKind::CodexPlan => ("OpenAI", "Codex, on your own plan"),
+            DestinationKind::Provider => (self.name.as_str(), self.host.as_str()),
+            DestinationKind::ThisComputer => return None,
+        };
+        Some(Recipient { name: name.into(), host: host.into() })
+    }
+
     fn agreement_with_taught(&self) -> String {
         format!("{}+taught", self.agreement())
     }
@@ -215,11 +255,15 @@ pub(crate) fn planner(
     };
     match brain {
         Brain::Claude => Ok((
-            PlannerConfig::ClaudeCli { path: None, model: None },
+            PlannerConfig::ClaudeCli { path: None, model: stored.claude_model.clone() },
             plan(DestinationKind::ClaudePlan, "Anthropic"),
         )),
         Brain::Codex => Ok((
-            PlannerConfig::CodexCli { path: None, model: None },
+            PlannerConfig::CodexCli {
+                path: None,
+                model: stored.codex_model.clone(),
+                slower: stored.codex_slower,
+            },
             plan(DestinationKind::CodexPlan, "OpenAI"),
         )),
         Brain::Provider => match moment_provider(provider_settings, keys) {
@@ -242,6 +286,16 @@ pub(crate) fn planner(
                 base_url: None,
             };
             provider(moment_provider(&settings, &KeyFile::default()), stored.pictures)
+        }
+        Brain::DeepSeek => {
+            let mut settings = provider_settings.clone();
+            settings.model = StoredModel {
+                preset: ModelPreset::OpenRouter,
+                model: Some(clipy_local_act::DEEPSEEK.to_string()),
+                base_url: None,
+            };
+            // Without pictures it is quicker, and less leaves the computer.
+            provider(moment_provider(&settings, keys), false)
         }
     }
 }
@@ -267,6 +321,15 @@ fn provider(found: MomentProvider, pictures: bool) -> Result<(PlannerConfig, Des
         MomentProvider::Unusable { message } => Err(message),
         MomentProvider::RulesOnly => Err(crate::i18n::t("errors.doNoProvider")),
     }
+}
+
+/// The name of a model, to hand to a command line tool. None when it cannot be
+/// one: it must not pass for an option of the tool.
+pub(crate) fn model_name(typed: &str) -> Option<String> {
+    let name = typed.trim();
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-._:/@[]".contains(c);
+    let one = name.len() <= 100 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(fits);
+    one.then(|| name.to_string())
 }
 
 /// Ollama names the models it runs on its own servers `…-cloud` or `…:cloud`.
@@ -318,22 +381,38 @@ pub(crate) fn enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 /// The planner for the stored choice, with where its data goes.
 pub(crate) fn chosen_planner(app: &AppHandle, stored: &Stored) -> Result<(PlannerConfig, Destination), String> {
-    planner_for(app, stored.brain, stored)
+    planner_for(app, stored.decides(), stored)
 }
 
 /// The same for the backup. None: there is none.
 pub(crate) fn chosen_backup(app: &AppHandle, stored: &Stored) -> Option<Result<(PlannerConfig, Destination), String>> {
-    let backup = stored.backup.filter(|backup| *backup != stored.brain)?;
+    let backup = stored.backup.filter(|backup| *backup != stored.decides())?;
     Some(planner_for(app, backup, stored))
 }
 
+/// The two command line tools, whichever the person chose for Do.
+pub(crate) fn plans(app: &AppHandle, stored: &Stored) -> [Result<(PlannerConfig, Destination), String>; 2] {
+    [Brain::Claude, Brain::Codex].map(|brain| planner_for(app, brain, stored))
+}
+
 fn planner_for(app: &AppHandle, brain: Brain, stored: &Stored) -> Result<(PlannerConfig, Destination), String> {
-    planner(
-        brain,
-        stored,
-        &crate::local::settings::load_settings(app),
-        &crate::local::settings::load_keys(app),
-    )
+    let keys = match brain {
+        Brain::DeepSeek => {
+            let key = super::deepseek::key(app).ok_or_else(|| crate::i18n::t("errors.doNoKey"))?;
+            openrouter_only(key)
+        }
+        _ => crate::local::settings::load_keys(app),
+    };
+    planner(brain, stored, &crate::local::settings::load_settings(app), &keys)
+}
+
+/// The key from Settings, Advanced, as the model provider's code takes one.
+fn openrouter_only(key: String) -> KeyFile {
+    let base_url = clipy_local_act::Preset::OpenRouter.base_url().unwrap_or_default().to_string();
+    KeyFile {
+        model: Some(ModelKey { preset: ModelPreset::OpenRouter, base_url, key }),
+        ..KeyFile::default()
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +480,49 @@ mod tests {
         let pictures = Stored { pictures: true, ..own.clone() };
         assert_eq!(agreement(&pictures, &one).unwrap(), "host:models.example.com+pictures");
         assert!(agreement(&own, &provider_free()).is_err(), "no provider chosen");
+    }
+
+    #[test]
+    fn a_chosen_model_stays_with_the_same_company() {
+        let keys = KeyFile::default();
+        let stored = Stored {
+            claude_model: Some("opus".into()),
+            codex_model: Some("gpt-6".into()),
+            ..Stored::default()
+        };
+        for (brain, wanted) in [(Brain::Claude, "opus"), (Brain::Codex, "gpt-6")] {
+            let (config, to) = planner(brain, &stored, &provider_free(), &keys).unwrap();
+            assert!(matches!(config, PlannerConfig::ClaudeCli { model: Some(m), .. }
+                | PlannerConfig::CodexCli { model: Some(m), .. } if m == wanted));
+            // What was agreed to is who gets the data, and that is the same.
+            assert_eq!(to, planner(brain, &Stored::default(), &provider_free(), &keys).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn deepseek_gets_text_only_and_only_over_openrouter() {
+        let stored = Stored { deepseek: true, deepseek_key: true, pictures: true, ..Stored::default() };
+        assert_eq!(stored.decides(), Brain::DeepSeek);
+        // Their own provider and its key have no part in it.
+        let settings = with_provider(ModelPreset::Custom, Some("https://models.example.com/v1"));
+        let keys = openrouter_only("sk-or-v1-made-up".into());
+        let (config, to) = planner(stored.decides(), &stored, &settings, &keys).unwrap();
+        let PlannerConfig::OpenAi { provider, vision: false } = config else { panic!("{config:?}") };
+        assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(provider.model, clipy_local_act::DEEPSEEK);
+        assert_eq!(provider.api_key.as_deref(), Some("sk-or-v1-made-up"));
+        assert!(!format!("{provider:?}").contains("made-up"));
+        assert_eq!((to.agreement().as_str(), to.name.as_str()), ("host:openrouter.ai", "OpenRouter"));
+        assert!(planner(Brain::DeepSeek, &stored, &settings, &KeyFile::default()).is_err(), "no key");
+    }
+
+    #[test]
+    fn a_model_name_is_never_an_option_of_the_tool() {
+        assert_eq!(model_name(" claude-opus-5-5[1m] ").as_deref(), Some("claude-opus-5-5[1m]"));
+        assert_eq!(model_name("gpt-6.1-luna").as_deref(), Some("gpt-6.1-luna"));
+        for bad in ["", "  ", "--resume", "-c", "opus --verbose", "a\nb", "\"x\"", &"a".repeat(101)] {
+            assert_eq!(model_name(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

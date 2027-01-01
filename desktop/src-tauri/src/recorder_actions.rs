@@ -16,12 +16,16 @@ const SHOT_PREFIX: &str = "Alt+Shift+";
 /// Clipboard history opens on ⇧⌘V (ClipBook's and Paste's key) and
 /// Ctrl+Shift+V (ClipClip's), the nearest thing to plain paste that does not
 /// replace it. Both cost apps their paste-as-plain-text key. Win+V is
-/// reserved by Windows, and Ctrl+Alt+V is AltGr+V, which types @ on
-/// Hungarian and other layouts.
+/// reserved by Windows, and Ctrl+Alt+V is AltGr+V there, which types @ on
+/// Hungarian and other layouts. Linux keeps AltGr apart, so it uses
+/// Ctrl+Alt+V: Ctrl+Shift+V is how every Linux terminal pastes, and holding
+/// it system-wide took paste away from terminals, Clipy Talk's included.
 #[cfg(target_os = "macos")]
 const CLIPBOARD_PREFIX: &str = "Meta+Shift+";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 const CLIPBOARD_PREFIX: &str = "Control+Shift+";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const CLIPBOARD_PREFIX: &str = PREFIX;
 /// Global actions and their default keys. The user can rebind each one
 /// (Preferences → Shortcuts); the choice lives in the settings store under
 /// `recorder_shortcut_<action>`, where an empty string means "off". The
@@ -234,7 +238,7 @@ pub fn set_recorder_shortcut(app: AppHandle, action: String, hotkey: String) -> 
     }
     if let Some(old) = old_shortcut.filter(|old| Some(*old) != new_shortcut) {
         if !shared_with_other(&app, &action, old) {
-            let _ = app.global_shortcut().unregister(old);
+            let_go(&app, old);
         }
     }
     crate::talk::combo::a_shortcut_changed(&app);
@@ -315,10 +319,26 @@ pub fn register_action(app: &AppHandle, action: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to register shortcut: {e}"))
 }
 
+/// Stops listening for `shortcut`, so other apps get those keys again.
+/// Whether Clipy was listening for it.
+pub(crate) fn let_go(app: &AppHandle, shortcut: Shortcut) -> bool {
+    let shortcuts = app.global_shortcut();
+    if !shortcuts.is_registered(shortcut) || shortcuts.unregister(shortcut).is_err() {
+        return false;
+    }
+    // On X11 the library leaves the request unsent in its buffer: Clipy no
+    // longer acts on the keys and no other app gets them either. Its next
+    // question to the X server sends it, and a second call asks one.
+    if cfg!(target_os = "linux") {
+        let _ = shortcuts.unregister(shortcut);
+    }
+    true
+}
+
 pub fn unregister_action(app: &AppHandle, action: &str) {
     if let Some(shortcut) = hotkey_for(app, action).and_then(|key| crate::commands::parse_hotkey(&key)) {
         if !shared_with_other(app, action, shortcut) {
-            let _ = app.global_shortcut().unregister(shortcut);
+            let_go(app, shortcut);
         }
     }
 }

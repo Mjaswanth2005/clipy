@@ -13,13 +13,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clipy_local_edition::disclosure::{self, failure_reason, Disclosure, SpokenOutcome};
 use clipy_local_edition::moments::{plan_rules, plan_with_provider, PlannerError};
-use clipy_local_edition::settings::{transcription_plan, MomentProvider};
+use clipy_local_edition::settings::{transcription_plan, MomentProvider, TranscriptionPlan};
 use clipy_local_edition::sidecar;
 use serde_json::Value;
 use tauri::{AppHandle, Runtime};
 
 use super::settings::{load_keys, load_settings};
-use super::{status, validate_moments, Moment, Transcript, DEVICE};
+use super::{status, validate_moments, Moment, Transcriber, Transcript, DEVICE};
 
 /// This recording's record of what left the computer.
 pub(super) fn read_disclosure(dir: &Path) -> Disclosure {
@@ -70,6 +70,15 @@ fn refresh_arec_boundary(dir: &Path, before: &str, after: &str) -> Result<()> {
 /// use.
 pub(super) fn transcribing_message<R: Runtime>(app: &AppHandle<R>) -> String {
     disclosure::transcribing_message(DEVICE, &transcription_plan(&load_settings(app)))
+}
+
+/// What transcribes with the settings in use; `None` with transcription off.
+pub(super) fn transcriber<R: Runtime>(app: &AppHandle<R>) -> Option<Transcriber> {
+    match transcription_plan(&load_settings(app)) {
+        TranscriptionPlan::Apple | TranscriptionPlan::Local(_) => Some(Transcriber::HERE),
+        TranscriptionPlan::Provider { recipient, .. } => Some(Transcriber::cloud(&recipient.name)),
+        TranscriptionPlan::Off => None,
+    }
 }
 
 /// Rules always; the model provider's spoken cues when one is set and
@@ -166,12 +175,12 @@ pub(super) fn transcribe<R: Runtime>(
     use std::time::Duration;
 
     use anyhow::bail;
-    use clipy_local_edition::settings::{stt_config, TranscriptionPlan};
+    use clipy_local_edition::settings::stt_config;
     use clipy_local_edition::transcript as gaps;
     use clipy_local_stt::{CancelToken, SttError};
     use serde_json::json;
 
-    use super::{media, native, write_json};
+    use super::{media, native, transcribing, write_json};
 
     while !dir.join("metadata.json").exists() {
         if cancel.load(Ordering::SeqCst) {
@@ -227,12 +236,11 @@ pub(super) fn transcribe<R: Runtime>(
         }
     };
 
-    status(
-        app,
-        dir,
-        "transcribing",
-        "Preparing audio for transcription",
-    )?;
+    let by = match &provider {
+        Some((_, recipient)) => Transcriber::cloud(&recipient.name),
+        None => Transcriber::HERE,
+    };
+    transcribing(app, dir, Some(&by), "Preparing audio for transcription")?;
     let Some(pcm) = media::extract_pcm(video, &dir.join("cancelled"))? else {
         return finish(transcript, gaps::NO_AUDIO_GAP, duration_ms);
     };
@@ -245,20 +253,20 @@ pub(super) fn transcribe<R: Runtime>(
     if let Some((_, recipient)) = &provider {
         // Recorded before any audio leaves the computer.
         update_disclosure(dir, |d| d.add_audio(recipient.clone()))?;
-        status(
+        transcribing(
             app,
             dir,
-            "transcribing",
+            Some(&by),
             &format!(
                 "Transcribing with {} ({}) using your key",
                 recipient.name, recipient.host
             ),
         )?;
     } else {
-        status(
+        transcribing(
             app,
             dir,
-            "transcribing",
+            Some(&by),
             &format!("Transcribing on this {DEVICE}"),
         )?;
     }
@@ -291,10 +299,10 @@ pub(super) fn transcribe<R: Runtime>(
                         let percent = (fraction.clamp(0.0, 1.0) * 100.0) as u64;
                         if percent >= announced + 5 {
                             announced = percent;
-                            let _ = status(
+                            let _ = transcribing(
                                 app,
                                 dir,
-                                "transcribing",
+                                Some(&by),
                                 &format!("Transcribing on this {DEVICE}: {percent}%"),
                             );
                         }
@@ -370,6 +378,7 @@ fn wait_for_model<R: Runtime>(
     use std::time::Duration;
 
     use super::settings as local_settings;
+    use super::transcribing;
 
     if local_settings::auto_declined(app) && !local_settings::model_download_running(model) {
         return Ok(false);
@@ -380,10 +389,10 @@ fn wait_for_model<R: Runtime>(
         return Ok(false);
     }
     let label = model.label();
-    status(
+    transcribing(
         app,
         dir,
-        "transcribing",
+        Some(&Transcriber::Download),
         &format!("Downloading the {label} speech model, once, for this recording"),
     )?;
     let outcome = handle.block_on(async {
@@ -401,10 +410,10 @@ fn wait_for_model<R: Runtime>(
                     let percent = local_settings::model_download_percent(model);
                     if percent.is_some() && percent != shown {
                         shown = percent;
-                        status(
+                        transcribing(
                             app,
                             dir,
-                            "transcribing",
+                            Some(&Transcriber::Download),
                             &format!(
                                 "Downloading the {label} speech model, once, for this recording: {}%",
                                 percent.unwrap_or(0)

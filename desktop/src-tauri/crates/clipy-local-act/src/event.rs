@@ -108,6 +108,20 @@ pub enum Outcome {
     /// A saved task: a step could not be done as it was, and `summary` says
     /// which. What came before it is done.
     Lost,
+    /// A test script came to its end, and not every step passed.
+    SomeFailed,
+}
+
+/// What came of a step of a test script. The words are those of `clipy qa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Passed,
+    Failed,
+    /// Only the person can do it or allow it.
+    NeedsPerson,
+    /// The ones before it failed, or the script ended.
+    NotRun,
 }
 
 /// What the video shows.
@@ -218,12 +232,26 @@ pub enum ActEvent {
         n: u32,
         of: u32,
     },
+    /// A step of a test script: once when it begins, without an outcome, and
+    /// once when it is over.
+    ScriptStep {
+        n: u32,
+        of: u32,
+        step: String,
+        expect: Option<String>,
+        outcome: Option<StepOutcome>,
+        /// Why it did not pass.
+        note: Option<String>,
+        /// A model was asked for it.
+        ai: bool,
+    },
     Paused {
         reason: PauseReason,
     },
     Resumed,
-    /// Right before the end of a run that got done with a model: what it did,
-    /// to save it, or why that cannot be saved. Nothing is written yet.
+    /// Right before the end of a run that did something, with a model or
+    /// without: what it did, to save it, or why that cannot be saved. Nothing
+    /// is written yet.
     Repeatable {
         draft: Option<Draft>,
         why: Option<Unsaveable>,
@@ -253,6 +281,14 @@ pub enum ActEvent {
 }
 
 impl ActEvent {
+    pub(crate) fn repeatable(draft: Result<Draft, Unsaveable>) -> ActEvent {
+        let (draft, why) = match draft {
+            Ok(draft) => (Some(draft), None),
+            Err(why) => (None, Some(why)),
+        };
+        ActEvent::Repeatable { draft, why }
+    }
+
     /// Is this the last event of a run?
     pub fn is_last(&self) -> bool {
         matches!(self, ActEvent::Finished { .. } | ActEvent::Failed { .. })

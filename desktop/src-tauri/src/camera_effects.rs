@@ -38,6 +38,9 @@ pub enum Frame {
     Geometric,
     Confetti,
     Botanical,
+    /// A plain band in `CameraEffects::frame_rgb`. Last, because
+    /// `camera_effects.m` goes by the number.
+    Solid,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -50,12 +53,25 @@ pub struct CameraEffects {
     /// before the colour mats still load.
     #[serde(default)]
     pub canvas_rgb: [u8; 3],
+    /// Only read when `frame` is `Solid`. Left out of the file while unset: a
+    /// Clipy from before it refuses a field it does not know, and would lose
+    /// the background of someone who goes back a version.
+    #[serde(default, skip_serializing_if = "is_unset")]
+    pub frame_rgb: [u8; 3],
+}
+
+fn is_unset(rgb: &[u8; 3]) -> bool {
+    *rgb == [0; 3]
 }
 
 impl CameraEffects {
-    fn canvas_rgb_packed(&self) -> u32 {
-        let [r, g, b] = self.canvas_rgb;
-        (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+    /// Drops the colour of a frame that is no longer in use, so it does not
+    /// stay in the file.
+    fn tidy(mut self) -> Self {
+        if self.frame != Frame::Solid {
+            self.frame_rgb = [0; 3];
+        }
+        self
     }
 }
 
@@ -65,14 +81,6 @@ pub(crate) struct BackgroundPixels {
     pub(crate) height: usize,
 }
 
-/// Opaque RGBA background pixels, for the Windows camera-only compositor.
-#[cfg(target_os = "windows")]
-pub(crate) type BackgroundImage = BackgroundPixels;
-
-#[cfg(target_os = "windows")]
-pub(crate) fn background_image(canvas: Canvas) -> Result<Option<Arc<BackgroundImage>>, String> {
-    background_pixels(canvas)
-}
 static CUSTOM: OnceLock<parking_lot::Mutex<Option<Arc<BackgroundPixels>>>> = OnceLock::new();
 static BUILT_INS: OnceLock<Result<Vec<Arc<BackgroundPixels>>, String>> = OnceLock::new();
 
@@ -146,6 +154,121 @@ fn background_pixels(canvas: Canvas) -> Result<Option<Arc<BackgroundPixels>>, St
         .as_ref()
         .map(|images| Some(images[index].clone()))
         .map_err(Clone::clone)
+}
+
+/// Background blur strength: a Gaussian's sigma as a share of the frame's
+/// longest side.
+#[cfg(target_os = "macos")]
+pub(crate) const BLUR_SHARE: f32 = 0.075;
+#[cfg(target_os = "windows")]
+pub(crate) const BLUR_SHARE: f32 = 0.035;
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const INK: [u8; 3] = [10, 13, 22];
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const CREAM: [u8; 3] = [250, 246, 240];
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const SUNSET_FROM: [u8; 3] = [255, 77, 41];
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const SUNSET_TO: [u8; 3] = [255, 176, 33];
+
+/// What goes behind the cut-out person, painted once for a size and kept
+/// until the choice changes.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[derive(Default)]
+pub(crate) struct CanvasCache {
+    key: Option<(Canvas, [u8; 3], usize, usize)>,
+    /// The image painted, to notice a new upload.
+    image: Option<Arc<BackgroundPixels>>,
+    pixels: Vec<u8>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl CanvasCache {
+    /// `width` × `height` opaque pixels, in RGBA or, with `bgra`, in BGRA
+    /// order. A transparent canvas is painted as ink, for a video that has
+    /// nothing to show through.
+    pub(crate) fn pixels(
+        &mut self,
+        effects: &CameraEffects,
+        (width, height): (usize, usize),
+        bgra: bool,
+    ) -> Result<&[u8], String> {
+        let image = background_pixels(effects.canvas)?;
+        let same_image = match (&self.image, &image) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        let key = Some((effects.canvas, effects.canvas_rgb, width, height));
+        if self.key != key || !same_image {
+            self.pixels = paint_canvas(effects, image.as_deref(), width, height);
+            if bgra {
+                self.pixels.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
+            }
+            self.key = key;
+            self.image = image;
+        }
+        Ok(&self.pixels)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn paint_canvas(effects: &CameraEffects, image: Option<&BackgroundPixels>, width: usize, height: usize) -> Vec<u8> {
+    let flat = |[r, g, b]: [u8; 3]| [r, g, b, 255].repeat(width * height);
+    match (effects.canvas, image) {
+        (_, Some(image)) => cover(image, width, height),
+        (Canvas::Cream, _) => flat(CREAM),
+        (Canvas::Solid, _) => flat(effects.canvas_rgb),
+        (Canvas::Sunset, _) => sunset(width, height),
+        _ => flat(INK),
+    }
+}
+
+/// From the bottom left corner to the top right one.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn sunset(width: usize, height: usize) -> Vec<u8> {
+    let (w, h) = (width as f32, height as f32);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let up = h - y as f32 - 0.5;
+        for x in 0..width {
+            let t = (((x as f32 + 0.5) * w + up * h) / (w * w + h * h)).clamp(0.0, 1.0);
+            let mix = |c: usize| {
+                let (from, to) = (f32::from(SUNSET_FROM[c]), f32::from(SUNSET_TO[c]));
+                (from + (to - from) * t).round() as u8
+            };
+            pixels.extend_from_slice(&[mix(0), mix(1), mix(2), 255]);
+        }
+    }
+    pixels
+}
+
+/// Scales `image` to cover the frame and cuts off what hangs over, evenly.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn cover(image: &BackgroundPixels, width: usize, height: usize) -> Vec<u8> {
+    let factor = (width as f64 / image.width as f64).max(height as f64 / image.height as f64);
+    let side = |length: usize, least: usize| ((length as f64 * factor).round() as usize).max(least);
+    let (scaled_width, scaled_height) = (side(image.width, width), side(image.height, height));
+    let Some(source) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        image.width as u32,
+        image.height as u32,
+        &image.data,
+    ) else {
+        return [INK[0], INK[1], INK[2], 255].repeat(width * height);
+    };
+    let scaled = image::imageops::resize(
+        &source,
+        scaled_width as u32,
+        scaled_height as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    let (left, top) = ((scaled_width - width) / 2, (scaled_height - height) / 2);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for row in scaled.as_raw().chunks_exact(scaled_width * 4).skip(top).take(height) {
+        pixels.extend_from_slice(&row[left * 4..(left + width) * 4]);
+    }
+    pixels
 }
 
 #[tauri::command]
@@ -305,6 +428,7 @@ pub fn get_camera_effects() -> EffectsResult {
 
 #[tauri::command]
 pub fn set_camera_effects(app: AppHandle, effects: CameraEffects) -> Result<(), String> {
+    let effects = effects.tidy();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if effects.background != Background::Original {
         return Err(crate::unsupported_on_this_platform(
@@ -331,31 +455,173 @@ pub fn set_camera_effects(app: AppHandle, effects: CameraEffects) -> Result<(), 
 extern "C" {
     fn clipy_camera_face_state_create() -> *mut std::ffi::c_void;
     fn clipy_camera_face_state_destroy(state: *mut std::ffi::c_void);
+    fn clipy_camera_person_state_create() -> *mut std::ffi::c_void;
+    fn clipy_camera_person_state_destroy(state: *mut std::ffi::c_void);
+    fn clipy_camera_person_mask(
+        person_state: *mut std::ffi::c_void,
+        input: *const u8,
+        width: usize,
+        height: usize,
+        stride: usize,
+        restart: bool,
+        mask_width: *mut usize,
+        mask_height: *mut usize,
+    ) -> *const u8;
     fn clipy_camera_effect(
         face_state: *mut std::ffi::c_void,
+        camera: *const u8,
         input: *const u8,
         width: usize,
         height: usize,
         stride: usize,
         output: *mut u8,
         output_stride: usize,
-        mode: i32,
-        canvas: i32,
         frame: i32,
-        canvas_rgb: u32,
+        frame_color: *const u8,
         opaque: bool,
-        background: *const u8,
-        background_width: usize,
-        background_height: usize,
         touch_up: f32,
         exposure_gain: f32,
         luma_out: *mut f32,
     ) -> i32;
 }
 
+/// Longest side of the copy Vision looks at.
+#[cfg(target_os = "macos")]
+const SEGMENTATION_MAX_SIDE: u32 = 640;
+/// After a longer gap Vision's own memory of the person starts afresh.
+#[cfg(target_os = "macos")]
+const SEGMENTATION_RESTART: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(target_os = "macos")]
+const EFFECT_UNAVAILABLE: &str =
+    "Camera background effect is unavailable. Choose Original to continue.";
+
+/// Finds the person with Apple Vision and puts them over the background.
+#[cfg(target_os = "macos")]
+struct Cutout {
+    person_state: *mut std::ffi::c_void,
+    /// Shrinks the frame for Vision. Averaged, not sampled: skipped pixels
+    /// make the mask shimmer along hair and stripes.
+    shrink: Option<ffmpeg::software::scaling::Context>,
+    matte: clipy_camera_matte::Matte,
+    canvas: CanvasCache,
+    started: std::time::Instant,
+    last: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for Cutout {
+    fn default() -> Self {
+        Self {
+            // Retained until Drop, like the face state.
+            person_state: unsafe { clipy_camera_person_state_create() },
+            shrink: None,
+            matte: clipy_camera_matte::Matte::new(clipy_camera_matte::Model::Fine),
+            canvas: CanvasCache::default(),
+            started: std::time::Instant::now(),
+            last: None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Cutout {
+    fn drop(&mut self) {
+        // No call is running and none keeps this pointer.
+        unsafe { clipy_camera_person_state_destroy(self.person_state) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Cutout {
+    /// Replaces the background of an RGBA `frame` in place.
+    fn apply(
+        &mut self,
+        frame: &mut ffmpeg::frame::Video,
+        effects: &CameraEffects,
+        opaque: bool,
+    ) -> Result<(), String> {
+        use clipy_camera_matte::{Backdrop, Mask, Order, Region};
+        use ffmpeg::{format::Pixel, frame::Video, software::scaling};
+        let (width, height) = (frame.width(), frame.height());
+        let longest = width.max(height).max(1);
+        let target = longest.min(SEGMENTATION_MAX_SIDE);
+        let side = |length: u32| (length * target / longest).max(2);
+        let mut resized = false;
+        if !self.shrink.as_ref().is_some_and(|shrink| {
+            shrink.input().width == width && shrink.input().height == height
+        }) {
+            resized = true;
+            self.shrink = Some(
+                scaling::Context::get(
+                    Pixel::RGBA,
+                    width,
+                    height,
+                    Pixel::RGBA,
+                    side(width),
+                    side(height),
+                    scaling::flag::Flags::AREA,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut small = Video::new(Pixel::RGBA, side(width), side(height));
+        self.shrink
+            .as_mut()
+            .ok_or("Camera effect converter is unavailable")?
+            .run(frame, &mut small)
+            .map_err(|e| e.to_string())?;
+
+        let now = std::time::Instant::now();
+        let paused = self.last.is_none_or(|last| now.duration_since(last) > SEGMENTATION_RESTART);
+        self.last = Some(now);
+        let (mut mask_width, mut mask_height) = (0usize, 0usize);
+        // `small` owns its rows at the stride given. The mask belongs to the
+        // person state and stays until its next call, which needs `&mut self`.
+        let mask = unsafe {
+            let data = clipy_camera_person_mask(
+                self.person_state,
+                small.data(0).as_ptr(),
+                small.width() as usize,
+                small.height() as usize,
+                small.stride(0),
+                resized || paused,
+                &mut mask_width,
+                &mut mask_height,
+            );
+            if data.is_null() {
+                return Err(EFFECT_UNAVAILABLE.into());
+            }
+            std::slice::from_raw_parts(data, mask_width * mask_height)
+        };
+        let mask = Mask {
+            data: mask,
+            width: mask_width,
+            height: mask_height,
+            stride: mask_width,
+            region: Region::whole(width as usize, height as usize),
+        };
+        let (width, height) = (width as usize, height as usize);
+        let backdrop = match (effects.background, effects.canvas) {
+            (Background::Blur, _) => Backdrop::Blur(BLUR_SHARE),
+            (_, Canvas::Transparent) if !opaque => Backdrop::Clear,
+            _ => Backdrop::Image(self.canvas.pixels(effects, (width, height), false)?),
+        };
+        let stride = frame.stride(0);
+        let at = now.duration_since(self.started);
+        if self.matte.composite(frame.data_mut(0), width, height, stride, Order::Rgba, mask, backdrop, at) {
+            Ok(())
+        } else {
+            Err(EFFECT_UNAVAILABLE.into())
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub struct Processor {
     face_state: *mut std::ffi::c_void,
+    /// Made with the first frame that needs its background replaced.
+    cutout: Option<Cutout>,
     converter: Option<ffmpeg::software::scaling::Context>,
     /// RGBA back to the input format, for a preview frame that only needed
     /// the look: it keeps the JPEG path instead of the far dearer PNG one.
@@ -372,6 +638,7 @@ impl Default for Processor {
         Self {
             // Each processor owns one retained native cache, released by Drop.
             face_state: unsafe { clipy_camera_face_state_create() },
+            cutout: None,
             converter: None,
             back_converter: None,
             gain: 1.0,
@@ -407,6 +674,10 @@ impl Processor {
         use ffmpeg::{format::Pixel, frame::Video, software::scaling};
         let settings = settings?;
         let look = current_look();
+        if settings.background == Background::Original {
+            // Frees the model, and forgets a room that may change meanwhile.
+            self.cutout = None;
+        }
         if settings.background == Background::Original
             && (!opaque || settings.frame == Frame::None)
             && !look.active()
@@ -419,11 +690,6 @@ impl Processor {
         let measure = look.auto_lighting && self.frame % AUTO_LIGHTING_PROBE_INTERVAL == 0;
         self.frame = self.frame.wrapping_add(1);
         let mut luma: f32 = -1.0;
-        let background = if settings.background == Background::Remove {
-            background_pixels(settings.canvas)?
-        } else {
-            None
-        };
         let (width, height) = (input.width(), input.height());
         if !self.converter.as_ref().is_some_and(|converter| {
             converter.input().format == input.format()
@@ -449,38 +715,50 @@ impl Processor {
             .ok_or("Camera effect converter is unavailable")?
             .run(&input, &mut rgba)
             .map_err(|e| e.to_string())?;
-        let mut output = Video::new(Pixel::RGBA, width, height);
-        let output_stride = output.stride(0);
-        // Both buffers own width × height RGBA pixels with FFmpeg-provided strides; the native call is synchronous and retains neither pointer.
-        let status = unsafe {
-            clipy_camera_effect(
-                self.face_state,
-                rgba.data(0).as_ptr(),
-                width as usize,
-                height as usize,
-                rgba.stride(0),
-                output.data_mut(0).as_mut_ptr(),
-                output_stride,
-                settings.background as i32,
-                settings.canvas as i32,
-                settings.frame as i32,
-                settings.canvas_rgb_packed(),
-                opaque,
-                background
-                    .as_ref()
-                    .map_or(std::ptr::null(), |pixels| pixels.data.as_ptr()),
-                background.as_ref().map_or(0, |pixels| pixels.width),
-                background.as_ref().map_or(0, |pixels| pixels.height),
-                look.touch_up,
-                self.gain,
-                if measure { &mut luma } else { std::ptr::null_mut() },
-            )
-        };
-        if status != 0 {
-            return Err(
-                "Camera background effect is unavailable. Choose Original to continue.".into(),
-            );
+        let framed = opaque && settings.frame != Frame::None;
+        // Metering needs the frame as captured, beside the one cut out.
+        let mut cut = None;
+        if settings.background != Background::Original {
+            let mut frame = if look.active() { rgba.clone() } else { std::mem::replace(&mut rgba, Video::empty()) };
+            self.cutout
+                .get_or_insert_with(Cutout::default)
+                .apply(&mut frame, &settings, opaque)?;
+            cut = Some(frame);
         }
+        let mut output = match cut {
+            // Nothing left to do natively.
+            Some(frame) if !look.active() && !framed => frame,
+            cut => {
+                let source = cut.as_ref().unwrap_or(&rgba);
+                // Without a look nothing is metered, so any frame will do.
+                let camera = if look.active() { &rgba } else { source };
+                let mut output = Video::new(Pixel::RGBA, width, height);
+                let output_stride = output.stride(0);
+                // All buffers own width × height RGBA pixels, the two inputs at the same FFmpeg-provided stride; the native call is synchronous and retains no pointer.
+                let status = unsafe {
+                    clipy_camera_effect(
+                        self.face_state,
+                        camera.data(0).as_ptr(),
+                        source.data(0).as_ptr(),
+                        width as usize,
+                        height as usize,
+                        source.stride(0),
+                        output.data_mut(0).as_mut_ptr(),
+                        output_stride,
+                        settings.frame as i32,
+                        settings.frame_rgb.as_ptr(),
+                        opaque,
+                        look.touch_up,
+                        self.gain,
+                        if measure { &mut luma } else { std::ptr::null_mut() },
+                    )
+                };
+                if status != 0 {
+                    return Err(EFFECT_UNAVAILABLE.into());
+                }
+                output
+            }
+        };
         if measure {
             self.gain = next_gain(self.gain, luma);
         }
@@ -560,6 +838,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canvases_are_painted_for_the_frame_and_kept() {
+        let mut cache = CanvasCache::default();
+        let mut paint = |canvas: Canvas, size: (usize, usize), bgra: bool| {
+            let effects = CameraEffects {
+                canvas,
+                canvas_rgb: [1, 2, 3],
+                ..CameraEffects::default()
+            };
+            cache.pixels(&effects, size, bgra).unwrap().to_vec()
+        };
+        // A video has nothing to show through a clear canvas.
+        assert_eq!(paint(Canvas::Transparent, (8, 4), false)[..4], [10, 13, 22, 255]);
+        assert_eq!(paint(Canvas::Cream, (8, 4), false)[..4], [250, 246, 240, 255]);
+        assert_eq!(paint(Canvas::Solid, (8, 4), true)[..4], [3, 2, 1, 255]);
+        let sunset = paint(Canvas::Sunset, (64, 36), false);
+        assert_eq!(sunset.len(), 64 * 36 * 4);
+        let bottom_left = &sunset[35 * 64 * 4..][..4];
+        assert!(bottom_left[1] < 80 && sunset[63 * 4 + 1] > 170, "coral at the bottom left, amber at the top right");
+        for size in [(320, 180), (90, 160)] {
+            assert_eq!(paint(Canvas::Studio, size, false).len(), size.0 * size.1 * 4);
+        }
+    }
+
+    #[test]
+    fn a_cover_image_fills_the_frame_from_its_middle() {
+        // Three columns, red, green and blue, into a frame as wide as one.
+        let image = BackgroundPixels {
+            data: [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].concat().repeat(3),
+            width: 3,
+            height: 3,
+        };
+        let pixels = cover(&image, 10, 30);
+        assert_eq!(pixels.len(), 10 * 30 * 4);
+        let middle = &pixels[(15 * 10 + 5) * 4..][..3];
+        assert!(middle[1] > 200 && middle[0] < 60 && middle[2] < 60, "{middle:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_custom_frame_is_a_plain_band_in_its_own_colour() {
+        let mut input = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA, 320, 240);
+        input.data_mut(0).fill(255);
+        let effects = CameraEffects {
+            frame: Frame::Solid,
+            frame_rgb: [18, 52, 86],
+            ..CameraEffects::default()
+        };
+        let output = Processor::default().process_with_settings(input, true, Ok(effects)).unwrap();
+        // Camera-only frames leave as BGRA; the band is max(3, 240 / 80) wide.
+        assert_eq!(&output.data(0)[..4], &[86, 52, 18, 255]);
+        let inside = output.stride(0) * 3 + 3 * 4;
+        assert_eq!(&output.data(0)[inside..inside + 4], &[255, 255, 255, 255]);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn decorative_frames_are_baked_for_camera_only_and_deferred_until_bubble_crop() {
@@ -603,12 +936,23 @@ mod tests {
             canvas: Canvas::Sunset,
             frame: Frame::Coral,
             canvas_rgb: [0, 0, 0],
+            frame_rgb: [0, 0, 0],
         };
-        assert_eq!(
-            serde_json::from_slice::<CameraEffects>(&serde_json::to_vec(&settings).unwrap())
-                .unwrap(),
-            settings
-        );
+        // Black included, which is also what an unset colour reads as.
+        for (frame, frame_rgb) in [(Frame::Coral, [0; 3]), (Frame::Solid, [0; 3]), (Frame::Solid, [18, 52, 86])] {
+            let settings = CameraEffects { frame, frame_rgb, ..settings };
+            assert_eq!(
+                serde_json::from_slice::<CameraEffects>(&serde_json::to_vec(&settings).unwrap())
+                    .unwrap(),
+                settings
+            );
+        }
+        // Without a custom frame the file is one an earlier Clipy can read,
+        // also after one was in use.
+        let left = CameraEffects { frame: Frame::Coral, frame_rgb: [18, 52, 86], ..settings };
+        assert!(!serde_json::to_string(&left.tidy()).unwrap().contains("frameRgb"));
+        let kept = CameraEffects { frame: Frame::Solid, ..left };
+        assert_eq!(kept.tidy(), kept);
         assert!(serde_json::from_str::<CameraEffects>(r#"{"background":"unknown"}"#).is_err());
         assert!(serde_json::from_str::<CameraEffects>(r#"{"frame":"unknown"}"#).is_err());
     }

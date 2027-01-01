@@ -9,5 +9,8 @@ segmentation/vision_wasm_internal.*
 # Staged sherpa-onnx DLLs for the local edition (scripts/stage-sherpa-onnx.mjs)
 sherpa-bin/
 
+# WebView2Loader.dll, staged for a Windows build made on a Mac or Linux
+webview2-bin/
+
 # SwiftPM output if parakeet/ is built by hand (build.rs uses target/parakeet-build)
 parakeet/.build/

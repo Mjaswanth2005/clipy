@@ -1,4 +1,4 @@
-import { createElement } from "react";
+import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IntlProvider } from "use-intl";
 import { describe, expect, it } from "vitest";
@@ -26,25 +26,40 @@ function page(model: ActControlModel, locale: Locale = "en") {
   return html.replace(/<[^>]*>/g, "|");
 }
 
+/** What the info icon beside the title opens ("Settings stay short"). */
+function behindTheIcon(model: ActControlModel) {
+  let more: unknown;
+  const Probe = () => {
+    const card = ControlModel({ model, saving: false, onSave: () => {}, onChanged: () => {} }) as ReactElement<{ more: string[] }>;
+    more = card.props.more;
+    return null;
+  };
+  renderToStaticMarkup(
+    createElement(IntlProvider, { locale: "en", messages: { desktop: en }, timeZone: "UTC", children: createElement(Probe) }),
+  );
+  return (more as string[]).join(" ");
+}
+
 describe("the card for the model that picks controls", () => {
-  it("says how large it is, where it comes from and where it stays before the button", () => {
+  it("shows its size, that it is optional and where it runs, and says the rest behind the icon", () => {
     const text = page(fresh);
     const button = text.indexOf("Download (3.2 GB)");
-    for (const fact of ["3.2 GB, from Hugging Face", "stays on this Mac", "without internet", "Apache License 2.0"]) {
+    expect(button).toBeGreaterThan(-1);
+    for (const fact of ["(optional)", "Runs on this Mac"]) {
       expect(text.indexOf(fact), fact).toBeGreaterThan(-1);
       expect(text.indexOf(fact), fact).toBeLessThan(button);
+    }
+    for (const fact of ["3.2 GB, from Hugging Face", "stays on this Mac", "without internet", "Apache License 2.0"]) {
+      expect(behindTheIcon(fresh)).toContain(fact);
     }
     expect(text).not.toContain("Remove");
   });
 
   it("is a choice: Do works without it and nothing comes unasked", () => {
-    const text = page(fresh);
-    const button = text.indexOf("Download (3.2 GB)");
-    for (const word of ["(optional)", "Do works without it", "Nothing is downloaded or used until you press Download"]) {
-      expect(text.indexOf(word), word).toBeGreaterThan(-1);
-      expect(text.indexOf(word), word).toBeLessThan(button);
+    for (const words of ["Do works without it", "Nothing is downloaded or used until you press Download"]) {
+      expect(behindTheIcon(fresh)).toContain(words);
     }
-    expect(text).not.toContain("cannot run it");
+    expect(page(fresh)).not.toContain("cannot run it");
   });
 
   it("says what a Mac that cannot run it needs, and offers no download", () => {

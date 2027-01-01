@@ -459,6 +459,9 @@ fn push_as(owner: Owner, samples: &[f32], sample_rate: u32, channels: u16, recor
         || samples.is_empty()
         || sample_rate == 0
         || channels == 0
+        // The recording this session listens to has stopped: this is the next
+        // one, which can start before the session is finished.
+        || (owner == Owner::Recording && AUDIO_ENDED.load(Ordering::Relaxed))
     {
         return;
     }
@@ -978,5 +981,15 @@ mod tests {
         assert!(!result.usable, "no audio reached the recognizer");
         assert!(!dictation_active());
         assert!(finish_dictation().is_none());
+
+        // A recording that stopped, not finished yet, while the next one
+        // records: the next one's audio never reaches its session. (In this
+        // test because the session is the app's only one.)
+        begin().unwrap();
+        end_audio();
+        push(&[0.5; 1_024], 48_000, 1, 0);
+        let result = finish().expect("the first recording's own result");
+        assert_eq!(result.fed_ms, 0);
+        assert!(!result.usable);
     }
 }

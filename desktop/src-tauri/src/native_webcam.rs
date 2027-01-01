@@ -47,7 +47,9 @@ const PREVIEW_MAX_HEIGHT: u32 = 540;
 #[cfg(target_os = "macos")]
 const PREVIEW_MIN_FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
 #[cfg(target_os = "macos")]
-const PREVIEW_FRAME_JITTER: Duration = Duration::from_millis(1);
+/// How early a frame may come and still be shown. Cameras deliver a few
+/// milliseconds around their rhythm; a 60 fps one is still held to 30.
+const PREVIEW_FRAME_JITTER: Duration = Duration::from_millis(8);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const CAMERA_START_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -1151,7 +1153,8 @@ mod tests {
         let mut last = None;
         let mut sent = 0;
         for index in 0..300_u64 {
-            let jitter = if index % 2 == 0 { 0 } else { 500 };
+            // Early and late by up to 5 ms, in no particular order.
+            let jitter = (index * 7919) % 5_000;
             let now = start + Duration::from_micros(index * 33_333 + jitter);
             if preview_frame_due(last, now) {
                 sent += 1;

@@ -1,5 +1,6 @@
 //! Dictation streamed to Clipy cloud while the Dictate key is held (Mac,
-//! Windows and the official Linux app).
+//! Windows and the official Linux app). A Show take's words use the same
+//! stream, fed from the recording (`local::show_stream`).
 //!
 //! With "Transcribe with" set to Clipy cloud, a batch request only starts
 //! once the key is let go, and Deepgram's pre-recorded API takes about 2 s for
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Runtime};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
@@ -280,7 +281,7 @@ fn corrects_itself(text: &str) -> bool {
 /// Opens a stream when "Transcribe with" is Clipy cloud and someone is signed
 /// in; `None` otherwise. Never blocks: the token and the socket are fetched
 /// on a task.
-pub(crate) fn start(app: &AppHandle) -> Option<(Feed, Stream)> {
+pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> Option<(Feed, Stream)> {
     let (bearer, base_url) = crate::local::clipy_cloud_credentials(app)?;
     let words = crate::transcription_dictionary::saved_prompt_words();
     // Settings → Transcription → Dictation languages, read per dictation.

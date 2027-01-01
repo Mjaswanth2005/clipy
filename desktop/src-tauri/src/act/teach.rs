@@ -141,6 +141,9 @@ pub(super) fn heard(app: &AppHandle, words: &str) -> bool {
         again_at_ms: None,
         saving: super::saved::Saving::No,
         finish: false,
+        script: Vec::new(),
+        sending: super::results::Sending::No,
+        worth_a_look: false,
     };
     let ui = Ui {
         phase: if answer.learned { Phase::Done } else { Phase::Stopped },

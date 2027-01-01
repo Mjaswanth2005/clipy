@@ -18,7 +18,7 @@ import { deviceName, hasAppleSpeech } from "../../lib/platform";
 /** Windows and Linux have no Apple Speech: a downloaded model is the engine,
  *  with one-click Delete and the engine menu (the Windows layout). */
 const pcLayout = !hasAppleSpeech;
-import { InlineSelect, SectionTitle, SettingRow } from "./ui";
+import { HelpLine, InlineSelect, SectionTitle, SettingRow } from "./ui";
 
 const APPLE = "apple";
 const LINK = "text-[13px] font-medium text-sheet-link hover:underline disabled:opacity-50";
@@ -259,6 +259,7 @@ export function TranscriptionSettings({ heading, cloud = false }: { heading?: st
             </>,
           )}
           subtitle={subtitle}
+          more={extra && !downloading ? t("model.moreNeedsDictionary") : undefined}
           trailing={trailing}
         />
         {error?.model === model.id && (
@@ -288,15 +289,17 @@ export function TranscriptionSettings({ heading, cloud = false }: { heading?: st
     <>
       <SectionTitle
         more={[
+          !cloud && !pcLayout && t("moreRecordings"),
           ...(cloud && !pcLayout ? [] : [pcLayout ? t("moreWindows", { device: deviceName }) : t("more")]),
           ...(slowPc ? [t("slowPcMore")] : []),
         ]}
       >
         {heading ?? t("title")}
       </SectionTitle>
-      <p className="px-5 pb-1 text-[12px] leading-snug text-ink-secondary">
-        {cloud && !pcLayout ? t("introCloud") : pcLayout ? t("introWindows") : t("intro")}
-      </p>
+      <HelpLine
+        className="px-5 pb-1 text-ink-secondary"
+        text={cloud && !pcLayout ? t("introCloud") : pcLayout ? t("introWindows") : t("intro")}
+      />
       {slowPc && (
         <p className="px-5 pb-1 text-[12px] font-medium leading-snug text-ink-text">{t("slowPc", { device: deviceName })}</p>
       )}

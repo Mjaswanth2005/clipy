@@ -113,6 +113,17 @@ export function isCombination(key: string): key is `${string}+${string}` {
   return key.includes("+");
 }
 
+/** Windows' talk keys that are two modifiers held together (`win_pair` in talk.rs). The names are what is printed on the keys. */
+const PAIRS: Record<string, readonly [string, string]> = {
+  ctrl_win: ["Ctrl", "Win"],
+  alt_win: ["Alt", "Win"],
+};
+
+/** The two keycaps of such a pair, or null for any other key. */
+export function pairKeycaps(key: string): readonly [string, string] | null {
+  return Object.hasOwn(PAIRS, key) ? PAIRS[key] : null;
+}
+
 /** What a key press does while a shortcut field is listening. */
 export type ShortcutCaptureAction =
   /** The input method owns the key; leave it alone. */

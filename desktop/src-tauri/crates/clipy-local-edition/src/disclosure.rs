@@ -80,6 +80,9 @@ pub struct Disclosure {
     /// to write meeting notes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Recipient>,
+    /// Models that received the transcript text to choose cuts for an edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<Recipient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<SpokenOutcome>,
 }
@@ -120,6 +123,26 @@ impl Disclosure {
         }
     }
 
+    /// Record that the transcript text is about to go to `recipient` to
+    /// choose cuts.
+    pub fn add_edit(&mut self, recipient: Recipient) {
+        if !self.edits.contains(&recipient) {
+            self.edits.push(recipient);
+        }
+    }
+
+    /// Who got the transcript to choose cuts, with a space in front. Empty
+    /// when nobody did. The official app adds it to its own statement.
+    pub fn edits_statement(&self) -> String {
+        if self.edits.is_empty() {
+            return String::new();
+        }
+        format!(
+            " The transcript text was sent to {} to choose cuts for an edit.",
+            list(&self.edits.iter().collect::<Vec<_>>())
+        )
+    }
+
     /// The AREC's "Evidence boundaries" statement for this recording.
     pub fn evidence_boundary(&self, device: &str) -> String {
         let remote: Vec<&Recipient> = self.text.iter().filter(|r| !r.is_this_computer()).collect();
@@ -136,7 +159,9 @@ impl Disclosure {
                 list(&self.audio.iter().collect::<Vec<_>>())
             ));
         }
-        if remote.is_empty() {
+        if remote.is_empty() && !self.edits.is_empty() {
+            out.push_str(&format!(" The interaction sidecar stays on this {device}."));
+        } else if remote.is_empty() {
             out.push_str(&format!(
                 " The transcript and the interaction sidecar stay on this {device}."
             ));
@@ -171,7 +196,8 @@ impl Disclosure {
                 list(&notes_here)
             ));
         }
-        if self.audio.is_empty() && remote.is_empty() && notes_remote.is_empty() {
+        out.push_str(&self.edits_statement());
+        if self.audio.is_empty() && remote.is_empty() && notes_remote.is_empty() && self.edits.is_empty() {
             out.push_str(" Nothing from this recording left this computer.");
         }
         out
@@ -316,6 +342,21 @@ mod tests {
         assert!(!text.to_lowercase().contains("for developers"), "{text}");
         assert!(!text.contains("Clipy"), "names no hosted service: {text}");
         assert!(!text.contains("OpenRouter") || text.contains("openrouter.ai"));
+    }
+
+    #[test]
+    fn a_model_that_chose_cuts_got_the_transcript() {
+        let mut d = Disclosure::default();
+        let claude = r("Anthropic", "Claude Code, on your own plan");
+        d.add_edit(claude.clone());
+        d.add_edit(claude);
+        let text = Disclosure::from_bytes(Some(&d.to_bytes())).evidence_boundary("Mac");
+        assert_eq!(
+            text,
+            "Video, audio and screenshots stay on this Mac. The interaction sidecar stays on this Mac. The transcript text was sent to Anthropic (Claude Code, on your own plan) to choose cuts for an edit."
+        );
+        assert_house_style(&text);
+        assert!(!String::from_utf8(Disclosure::default().to_bytes()).unwrap().contains("edits"));
     }
 
     #[test]

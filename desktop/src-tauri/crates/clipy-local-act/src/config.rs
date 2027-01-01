@@ -2,9 +2,11 @@
 
 use crate::event::Outcome;
 use crate::guide::Guide;
+use crate::logins::Logins;
 use crate::pick::Picker;
 use crate::pointed::Pointed;
 use crate::saved::SavedStep;
+use crate::script::Script;
 use crate::teach::Taught;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -62,15 +64,20 @@ pub struct WindowRef {
 #[derive(Clone, Debug)]
 pub enum PlannerConfig {
     /// The `claude` command line tool. `path` None: looked up on PATH and in
-    /// the usual install folders.
+    /// the usual install folders. `model` None: the quick one, and a stronger
+    /// one when that gets stuck.
     ClaudeCli {
         path: Option<PathBuf>,
         model: Option<String>,
     },
-    /// The `codex` command line tool.
+    /// The `codex` command line tool. `model` None: the quick one where the
+    /// plan has it.
     CodexCli {
         path: Option<PathBuf>,
         model: Option<String>,
+        /// Codex's standard speed, for less of the plan. Off: the speed its
+        /// own app uses for the model, until little of the plan is left.
+        slower: bool,
     },
     /// Any OpenAI-compatible endpoint, Ollama and LM Studio included. Build it
     /// with `ProviderConfig::from_preset`. `vision` sends the screenshot too.
@@ -170,6 +177,12 @@ pub struct ActConfig {
     /// Go ahead without a yes where that is safe enough: see
     /// `safety::goes_ahead`. Off: every action the gate asks about is asked.
     pub auto: bool,
+    /// With `auto`: goes ahead with every step but what costs money, is gone
+    /// for good, is seen by others or changes the computer, and with those too
+    /// when the person's own words order them (`safety::weighs`, `orders`).
+    pub full_auto: bool,
+    /// The model that reads the person's words for that. None: `planner`.
+    pub reader: Option<PlannerConfig>,
     /// Mac: apps and pages are opened by the system itself, which takes no
     /// time, and a task that is only that needs no driver. With `auto`, on
     /// every system: the sound and the screen's brightness too. Off in tests.
@@ -187,6 +200,9 @@ pub struct ActConfig {
     /// What the person asked for just before, the oldest first, so that the
     /// task can go on from it: "make the second one red".
     pub before: Vec<Before>,
+    /// The model gets the window's words and its picture only when those are
+    /// not enough: it can ask for one. For a model that a picture slows down.
+    pub words_first: bool,
     /// What the person pointed at while they said the task.
     pub pointed: Vec<Pointed>,
     /// When the last word of the task was said. None: it was not spoken.
@@ -197,6 +213,13 @@ pub struct ActConfig {
     /// The steps of a saved task, done instead of asking a model. Set by
     /// [`crate::repeat`].
     pub(crate) repeat: Option<Vec<SavedStep>>,
+    /// A test script instead of one task. `Limits::max_duration` is for all of
+    /// it, the actions for each step.
+    pub script: Option<Script>,
+    /// The logins the person saved. Only a script uses them, by name.
+    pub logins: Option<Logins>,
+    /// The script comes out of a file, so its words are no yes any more.
+    pub saved_script: bool,
     /// Guide: the recording or tutorial whose steps it shows.
     pub guide: Option<Guide>,
 }
@@ -242,15 +265,21 @@ impl ActConfig {
             ffmpeg: None,
             may_come_forward: false,
             auto: false,
+            full_auto: false,
+            reader: None,
             system_open: false,
             programs: None,
             picker: None,
             talking: false,
             before: Vec::new(),
+            words_first: false,
             pointed: Vec::new(),
             said_at: None,
             taught: Vec::new(),
             repeat: None,
+            script: None,
+            logins: None,
+            saved_script: false,
             guide: None,
         }
     }

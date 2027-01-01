@@ -60,6 +60,8 @@ mod screenshot_win;
 mod windows_privacy;
 mod native_webcam;
 mod webcam_controls;
+#[cfg(target_os = "macos")]
+mod window_drag;
 mod mic_echo;
 mod mic_monitor;
 mod avcc;
@@ -82,6 +84,8 @@ mod types;
 // backend. Mic capture is already cross-platform via cpal.
 mod capture;
 // X11 display and window discovery for Clipy Local on Linux (#727).
+#[cfg(target_os = "linux")]
+mod appimage;
 #[cfg(target_os = "linux")]
 mod linux_x11;
 // `.arec` files the Linux file manager hands over in argv (#727).
@@ -108,6 +112,7 @@ mod recording_intent;
 mod recording_controls;
 mod annotation;
 mod camera_effects;
+mod custom_colors;
 #[cfg(target_os = "macos")]
 mod camera_preview_ws;
 mod recorder_actions;
@@ -151,6 +156,9 @@ mod talk_practice;
 // Esc belongs to Clipy while a Talk take or the window picker is listening
 // for it, so the app in front never sees it.
 mod esc_swallow;
+// Holding Right Shift to talk must not open Windows' Filter Keys.
+#[cfg(any(target_os = "windows", test))]
+mod filter_keys;
 // Dictation for the Dictate key: the microphone only, no recording.
 mod dictation;
 // Do mode: one tap, then one spoken task after the other.
@@ -360,6 +368,23 @@ fn get_desktop_session() -> &'static str {
     }
 }
 
+/// Whether Clipy's shortcuts reach it while another app is in front: "all",
+/// "record" (Wayland with a GlobalShortcuts portal, which start/stop is bound
+/// through) or "none" (Wayland without one, such as GNOME before 48). Off the
+/// main thread: a hung portal answers late.
+#[tauri::command(async)]
+fn get_shortcut_reach() -> &'static str {
+    #[cfg(target_os = "linux")]
+    if linux_x11::session_type() == "wayland" {
+        return if capture::linux_global_shortcuts::global_shortcuts_available() {
+            "record"
+        } else {
+            "none"
+        };
+    }
+    "all"
+}
+
 /// `XDG_SESSION_TYPE` as setup names it; "tty", "mir" and unset are unknown.
 #[cfg(any(target_os = "linux", test))]
 fn desktop_session_kind(session_type: &str) -> &'static str {
@@ -381,15 +406,31 @@ fn linux_registers_scheme_at_runtime(appimage: bool, executable: &std::path::Pat
     appimage || !(executable.starts_with("/usr/") || executable.starts_with("/opt/"))
 }
 
+/// Once in the binary: it holds the whole front end.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The small second process that outlives a crash (`filter_keys.rs`).
+    #[cfg(target_os = "windows")]
+    if filter_keys::put_back_asked() {
+        return;
+    }
+    // An agent runs this app as a command (`<this app> edit <recording>`).
+    if let Some(args) = local::edit::client::asked(std::env::args_os()) {
+        std::process::exit(local::edit::client::run(&args, &context().config().identifier));
+    }
+    #[cfg(target_os = "linux")]
+    appimage::use_the_desktops_wayland();
     tracing_subscriber::registry()
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with(tracing_subscriber::fmt::layer())
         .with(problem_report::Recent)
         .init();
 
-    let context = tauri::generate_context!();
+    let context = context();
     // Tauri would panic on this while building the first window.
     #[cfg(target_os = "windows")]
     if startup_folder::stop_if_refused(&context.config().identifier) {
@@ -501,11 +542,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             get_desktop_session,
+            get_shortcut_reach,
             #[cfg(target_os = "linux")]
             local_media::local_media_url,
             edition::get_edition,
             edition::set_guest_mode,
             edition::get_distribution,
+            custom_colors::get_custom_colors,
+            custom_colors::remember_custom_color,
             annotation::get_annotation_color,
             annotation::set_annotation_color,
             annotation::clear_annotations,
@@ -550,8 +594,12 @@ pub fn run() {
             act::act_stop,
             act::act_dismiss,
             act::act_open_run,
+            act::results::act_send_result,
+            act::script::act_box_words,
             act::act_close_box,
             act::act_run_typed,
+            act::script::act_read_script,
+            act::script::act_box_height,
             act::act_open_settings,
             act::guide::act_guide_offer,
             act::guide::act_guide_recording,
@@ -564,6 +612,11 @@ pub fn run() {
             act::saved::act_task_name,
             act::saved::act_task_save,
             act::saved::act_task_fill,
+            act::deepseek::save_do_deepseek_key,
+            act::deepseek::delete_do_deepseek_key,
+            act::logins::get_do_logins,
+            act::logins::save_do_login,
+            act::logins::delete_do_login,
             act::saved::get_saved_tasks,
             act::saved::run_saved_task,
             act::saved::rename_saved_task,
@@ -699,6 +752,16 @@ pub fn run() {
             local::library::show_local_library,
             local::library::save_local_recording_video,
             local::library::export_local_recording_zip,
+            local::edit::look_local_edit,
+            local::edit::choose_local_edit_music,
+            local::edit::live::show_local_edit,
+            local::edit::hand_over::local_edit_agents,
+            local::edit::hand_over::hand_over_local_edit,
+            local::edit::read_local_edit,
+            local::edit::find_local_edit_fillers,
+            local::edit::ask_local_edit,
+            local::edit::save_local_edit,
+            local::edit::cancel_local_edit,
             local::delete_local_recording,
             local::set_local_recording_kept,
             local::rename_local_recording,
@@ -796,6 +859,8 @@ pub fn run() {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            window_drag::install();
             // The camera hover pill is shown and hidden from the native
             // pointer position, not from webview hover events.
             webcam_controls::ensure_running(app.handle());
@@ -913,6 +978,10 @@ pub fn run() {
             }
             #[cfg(target_os = "linux")]
             spawn_wayland_portal_hotkey(app.handle().clone(), saved_hotkey.clone());
+            #[cfg(target_os = "linux")]
+            for overlay in ["source-highlight", "cursor-trail"] {
+                commands::cover_panels(app.handle(), overlay);
+            }
 
             clipboard_history::init(app.handle());
             dictation_history::init(app.handle());
@@ -1081,6 +1150,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 encoder_guard::clean_exit();
                 clipboard_swap::on_exit(app);
+                #[cfg(target_os = "windows")]
+                filter_keys::on_exit();
                 #[cfg(target_os = "macos")]
                 shutdown::release_speech_model();
             }

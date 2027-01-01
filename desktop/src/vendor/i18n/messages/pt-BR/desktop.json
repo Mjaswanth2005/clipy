@@ -93,6 +93,7 @@
       "talkKeptWhileRecording": "Suas palavras não aparecem na tela enquanto você grava. Elas ficam guardadas no Clipy, em Transcribe.",
       "clipboardClosedWhileRecording": "O histórico da área de transferência fica fechado enquanto você grava, para que o que você copiou fique fora da gravação.",
       "dictateNeedsModelLinux": "O Clipy Talk transforma suas palavras em texto neste computador. Baixe um modelo de transcrição em Configurações do Clipy, Transcrição e segure a tecla de novo.",
+      "dictateNeedsModelRecording": "O Clipy Talk precisa de um modelo próprio durante esta gravação, porque ela está usando o reconhecimento de fala da Apple. Baixe um em Configurações do Clipy, Transcrição e tente de novo.",
       "updateReady": "O Clipy {version} foi baixado. Ele é instalado quando você fecha o Clipy, ou escolha Reiniciar para concluir a atualização no menu do Clipy.",
       "updateReadyRestart": "O Clipy {version} foi baixado. Para instalar, escolha Reiniciar para concluir a atualização no menu do Clipy.",
       "doDone": "Sua tarefa está pronta. Veja o que o Clipy fez no cartão na sua tela.",
@@ -107,7 +108,9 @@
       "doFailed": "O Clipy não conseguiu transformar suas palavras em texto, então nada foi feito.",
       "doInterrupted": "O Clipy parou de ouvir porque uma gravação começou. Nada foi feito.",
       "doNeedsModel": "O Do transforma suas palavras em texto neste computador. Baixe um modelo de transcrição em Configurações do Clipy, Transcrição e segure a tecla de novo. Você também pode digitar uma tarefa pelo menu do Clipy.",
-      "practiceNotReady": "A transcrição ainda está sendo preparada. Tente de novo em instantes."
+      "practiceNotReady": "A transcrição ainda está sendo preparada. Tente de novo em instantes.",
+      "doScriptStep": "{n} de {of}: {step}",
+      "doSomeFailed": "Seu roteiro chegou ao fim e alguns passos não passaram. O cartão na tela diz quais."
     },
     "windowTitles": {
       "whatsNew": "Novidades do Clipy",
@@ -138,6 +141,13 @@
     },
     "errors": {
       "localVideoUnreadable": "O Clipy não conseguiu ler o arquivo de vídeo desta gravação, então ela não foi processada. Clique em Tentar de novo para tentar outra vez.",
+      "editNotReady": "Aguarde até esta gravação ficar pronta e depois edite.",
+      "editWhileRecording": "Termine a gravação primeiro e depois salve a edição.",
+      "editAlreadySaving": "Outra edição está sendo salva. Tente de novo quando terminar.",
+      "editTooShort": "Mantenha pelo menos um segundo da gravação.",
+      "editNoAi": "Instale antes o Claude Code ou o Codex, ou escolha um modelo em Configurações, Do.",
+      "editAiMisread": "A resposta da IA não combinou com esta gravação. Diga de outro jeito ou corte à mão.",
+      "editTooLongForAi": "Esta transcrição é longa demais para a IA. Corte à mão.",
       "recordingFileMissing": "O Clipy não encontrou o arquivo desta gravação. Ele pode ter sido movido ou excluído.",
       "revealRecordingFileFailed": "O Clipy não conseguiu mostrar o arquivo da gravação. Tente novamente.",
       "notSignedIn": "Você não entrou na sua conta",
@@ -172,7 +182,7 @@
       "dictationMicUnavailable": "Não foi possível abrir o microfone. Confira o microfone escolhido nas configurações de gravação do Clipy e o acesso ao Microfone em Ajustes do Sistema, Privacidade e Segurança.",
       "talkKeyInUse": "Essa tecla já é usada pelo outro tipo de gravação (Option inclui o Option direito). Escolha outra tecla ou remova-a lá primeiro.",
       "dictationMicUnavailableWindows": "Não foi possível abrir o microfone. Confira o microfone escolhido nas configurações de gravação do Clipy e se o acesso ao microfone está ativado em Configurações do Windows, Privacidade e segurança, Microfone.",
-      "talkKeyUnsupportedWindows": "Essa tecla não funciona sozinha. Pressione Ctrl, Ctrl direito, Shift direito ou F1 a F20, ou uma combinação como Ctrl+Alt+D. Alt sozinho abre o menu do app, e a tecla do Windows é do Windows.",
+      "talkKeyUnsupportedWindows": "Essa tecla não funciona sozinha. Pressione Ctrl+Win, Alt+Win, Ctrl, Ctrl direito, Shift direito ou F1 a F20, ou uma combinação como Ctrl+Alt+D. Alt sozinho abre o menu do app, e a tecla do Windows sozinha é do Windows.",
       "waylandNoPortalLinux": "O Clipy grava o Wayland pelo portal de compartilhamento de tela da área de trabalho, e esta sessão não tem nenhum. Instale o xdg-desktop-portal e o backend da sua área de trabalho (xdg-desktop-portal-gnome, -kde, -wlr ou -hyprland) e entre de novo, ou escolha uma sessão “X11” ou “Xorg” na tela de login.",
       "x11NoDisplayLinux": "O Clipy não conseguiu acessar a sua tela do X11, então não pode gravar a tela. Inicie o Clipy pela sua sessão da área de trabalho (DISPLAY precisa estar definido) e tente de novo.",
       "waylandPickWindowLinux": "No Wayland, as janelas são escolhidas na caixa de diálogo do sistema. Escolha “Escolher na caixa de diálogo do sistema” e depois selecione a janela lá.",
@@ -220,6 +230,11 @@
       "doInstallFailed": "O app auxiliar não foi instalado: {reason}",
       "doNotYourClick": "Clique em Permitir (Allow) com o seu próprio mouse. Cliques enviados por outros apps não contam.",
       "doNoRecording": "Esta tarefa não tem gravação na sua biblioteca.",
+      "doNoResult": "Não dá mais para enviar este resultado. Execute o script de novo.",
+      "doResultSignIn": "Entre na Clipy para enviar o resultado de um script.",
+      "doResultNotSent": "O resultado não foi enviado. Verifique sua conexão e tente de novo.",
+      "doRecordingNotSent": "O resultado está na Clipy, mas a gravação não. {reason}",
+      "doScriptNotHere": "Este script não está salvo neste computador. Cole-o para executar.",
       "talkComboInUse": "O Clipy já usa essa combinação. Escolha outra ou remova-a lá primeiro.",
       "talkComboTypes": "Shift com uma letra ou um número digita. Adicione Control, Option, Command ou Alt, ou use Shift com F1 a F20.",
       "talkComboPoints": "Segurar Control aponta para as coisas enquanto você mostra. Para o Clipy Show, escolha uma combinação sem Control.",
@@ -242,7 +257,18 @@
       "guideNotShared": "O YouTube não liberou esse vídeo. Verifique se o link está certo e se o vídeo é público.",
       "guideNoCaptions": "Este vídeo não tem legendas, então não há texto para montar os passos. Tente outro tutorial.",
       "guideNotOpen": "Essa gravação não existe mais, ou você não pode abri-la com esta conta.",
-      "guideNoWords": "Nada é dito nem clicado nessa gravação, então não há passos para mostrar."
+      "guideNoWords": "Nada é dito nem clicado nessa gravação, então não há passos para mostrar.",
+      "doScriptMode": "Um roteiro é executado em Background ou Drive. Escolha um em Configurações do Clipy, Do.",
+      "doScriptLong": "Um roteiro pode ter 100 passos. Cole uma parte.",
+      "doLoginName": "Dê ao login um nome com letras ou números, sem aspas.",
+      "doLoginPlace": "Digite o site, como shop.example.com, ou o nome de um app. Um navegador é todos os sites, então não pode ter um login.",
+      "doLoginEmpty": "Preencha o usuário e a senha.",
+      "doLoginFailed": "O login não foi alterado: {reason}",
+      "doNoKey": "Adicione sua chave do OpenRouter em Configurações do Clipy, Avançado.",
+      "doKeyWrong": "Isso não é uma chave do OpenRouter. Ela começa com sk-or-.",
+      "doKeyFailed": "A chave não foi alterada: {reason}",
+      "editMusicUnreadable": "O Clipy não conseguiu ler esse arquivo de música. Tente um MP3, M4A ou WAV.",
+      "editMusicGone": "A música não está mais aqui. Adicione de novo."
     },
     "sources": {
       "chooseInSystemDialogLinux": "Escolher na caixa de diálogo do sistema"
@@ -298,6 +324,10 @@
       "reading": "Lendo o tutorial",
       "gettingHelper": "Baixando o yt-dlp, que lê as legendas",
       "making": "Montando os passos"
+    },
+    "localEdit": {
+      "titleSuffix": " (editado)",
+      "musicFiles": "Música"
     }
   },
   "app": {
@@ -364,7 +394,7 @@
     "hidePrevious": "Ocultar gravações anteriores",
     "previous": "Gravações anteriores ({count})",
     "fullApp": {
-      "pitch": "Quer links que qualquer pessoa pode assistir, IA sem chaves para gerenciar e espaços de equipe? Isso é o app completo {fullApp}, um download separado.",
+      "pitch": "O {fullApp} tem links de compartilhamento, IA integrada e espaços de equipe.",
       "button": "Baixar o {fullApp}"
     },
     "empty": "Ainda não há gravações locais"
@@ -392,18 +422,26 @@
     },
     "clipboardSubtitle": {
       "off": "Cole qualquer coisa que você copiou antes. Fica neste {device}.",
-      "registered": "Cole qualquer coisa que você copiou antes com {hotkey}. Fica neste {device}.",
-      "unavailable": "{hotkey} não está disponível, então nada é salvo. Escolha outra tecla em Atalhos.",
-      "noKey": "Precisa de um atalho para abrir. Defina um para Área de transferência em Atalhos."
+      "registered": "Abre com {hotkey}. Fica neste {device}.",
+      "unavailable": "Nada é salvo: {hotkey} não está disponível. Mude abaixo.",
+      "noKey": "Precisa de um atalho para abrir. Defina um abaixo."
     },
     "reduceNoise": {
       "title": "Reduzir ruído de fundo",
       "subtitle": "Diminui ruídos constantes do ambiente, como ventilador ou ar-condicionado.",
       "needsMic": "Disponível quando o microfone está ligado"
     },
+    "cameraBackground": {
+      "title": "Fundo da câmera",
+      "subtitle": "Desfoque, remova ou troque o que está atrás de você."
+    },
+    "cameraFrame": {
+      "title": "Moldura da câmera",
+      "subtitle": "Uma borda em volta da sua câmera."
+    },
     "cameraEffects": {
-      "title": "Efeitos de câmera",
-      "subtitle": "Fundos, recorte e molduras ficam em Efeitos, no gravador."
+      "title": "Fundo e moldura da câmera",
+      "change": "Alterar"
     },
     "resolution": {
       "title": "Resolução",
@@ -466,7 +504,7 @@
     },
     "launchAtLogin": {
       "title": "Abrir ao iniciar sessão",
-      "approval": "Permita o Clipy em Ajustes do Sistema → Geral → Itens de Início para concluir.",
+      "approval": "Permita o Clipy em Ajustes do Sistema → Geral → Itens de Início.",
       "unavailable": "Mova o Clipy para Aplicativos para abrir ao iniciar sessão.",
       "subtitle": "Deixa o Clipy pronto na barra de menus"
     },
@@ -485,12 +523,12 @@
       "more": "Adicione setas, caixas, texto ou uma tarja por lá. Quando está desativado, a captura é copiada na hora."
     },
     "clipboardHistory": "Histórico da área de transferência",
-    "clipboardClash": "{app} também abre com {hotkey}, então pode receber a tecla no lugar do Clipy. Desinstale o {app} ou escolha outra tecla para Área de transferência em Atalhos.",
+    "clipboardClash": "{app} também usa {hotkey}. Desinstale-o ou escolha outra tecla.",
     "shortcutsHint": "Clique em um campo e pressione as teclas.",
-    "localInfo": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e são apagados após {days} dias, a menos que sejam mantidos. As gravações na nuvem mantêm uma cópia local só até o envio terminar.",
-    "localEditionInfo": "As gravações locais e o contexto AREC ficam na pasta do Clipy neste {device} e são apagados após {days} dias, a menos que você opte por mantê-los.",
-    "localEditionInfoNever": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e nunca são apagados automaticamente.",
-    "localInfoNever": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e nunca são apagados automaticamente. As gravações na nuvem mantêm uma cópia local só até o envio terminar.",
+    "moreLocalInfo": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e são apagados após {days} dias, a menos que sejam mantidos. As gravações na nuvem mantêm uma cópia local só até o envio terminar.",
+    "moreLocalEditionInfo": "As gravações locais e o contexto AREC ficam na pasta do Clipy neste {device} e são apagados após {days} dias, a menos que você opte por mantê-los.",
+    "moreLocalEditionInfoNever": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e nunca são apagados automaticamente.",
+    "moreLocalInfoNever": "As gravações locais e o contexto AREC delas ficam na pasta do Clipy neste {device} e nunca são apagados automaticamente. As gravações na nuvem mantêm uma cópia local só até o envio terminar.",
     "retention": {
       "title": "Manter gravações locais por",
       "subtitle": "As mais antigas vão para a Lixeira, a menos que sejam mantidas.",
@@ -518,24 +556,26 @@
     "signIn": "Entrar",
     "language": {
       "title": "Idioma",
-      "subtitle": "Menus, janelas e notificações. O padrão do sistema segue o idioma do seu {os}.",
+      "subtitle": "O padrão do sistema segue o idioma do seu {os}.",
       "label": "Idioma"
     },
     "advanced": {
-      "intro": "Para mostrar um problema com o próprio Clipy, por exemplo quando o suporte pedir. As mudanças valem a partir da próxima gravação.",
+      "intro": "Para mostrar um problema com o próprio Clipy.",
+      "moreIntro": "Por exemplo, quando o suporte pedir. As mudanças valem a partir da próxima gravação.",
       "mode": {
         "title": "Modo avançado",
-        "subtitle": "Ativa as opções abaixo. Desativado, as gravações nunca mostram as janelas do Clipy."
+        "subtitle": "Ativa as opções abaixo.",
+        "more": "Desativado, as gravações nunca mostram as janelas do Clipy."
       },
       "controls": {
         "title": "Mostrar os controles do Clipy nas gravações",
-        "subtitle": "O painel de gravação, as dicas e a barra da câmera aparecem no que você grava.",
-        "linux": "O Linux grava todas as janelas na tela, então os controles do Clipy já aparecem nas suas gravações."
+        "subtitle": "O painel de gravação, as dicas e a barra da câmera.",
+        "linux": "No Linux, eles sempre aparecem nas suas gravações."
       },
       "clipboard": {
         "title": "Mostrar o seletor da área de transferência nas gravações",
-        "subtitle": "O seletor e o que você copiou aparecem no que você grava. Confira a gravação antes de compartilhar.",
-        "linux": "O seletor pode abrir durante uma gravação e aparece nela, com o que você copiou. Confira a gravação antes de compartilhar."
+        "subtitle": "O que você copiou também aparece. Confira antes de compartilhar.",
+        "moreLinux": "O seletor pode abrir durante uma gravação e aparece nela."
       },
       "overlay": {
         "title": "Mostrar um painel de depuração nas gravações",
@@ -543,13 +583,42 @@
         "more": "Fica no canto superior do que você grava e mostra taxa de quadros, áudio, envio e memória."
       },
       "footer": {
-        "mac": "Uma gravação de uma única janela nunca os mostra. Grave a tela ou uma área.",
-        "other": "Gravações feitas com estas opções indicam que as janelas do Clipy estão na imagem."
+        "mac": "Para vê-los, grave a tela ou uma área, não uma única janela.",
+        "other": "As gravações indicam que as janelas do Clipy estão na imagem."
+      },
+      "doModels": {
+        "title": "Modelos para o Do",
+        "more": "O Do escolhe sozinho um modelo rápido. Outro pode ser mais lento, errar mais ou gastar mais do seu plano.",
+        "quick": "o mais rápido",
+        "other": "Outro modelo",
+        "name": "Nome do modelo",
+        "save": "Salvar",
+        "claude": {
+          "title": "No seu plano do Claude"
+        },
+        "codex": {
+          "title": "No seu plano do Codex",
+          "more": "Se o seu plano não tem o GPT-6 Luna, o Do usa o seu modelo habitual do Codex."
+        },
+        "codexFast": {
+          "title": "Codex mais rápido",
+          "more": "Usa 2,5 vezes mais do seu plano do Codex. Quando resta menos de um décimo, o Do continua na velocidade normal."
+        },
+        "deepSeek": {
+          "title": "DeepSeek Flash",
+          "hint": "Para testar: muito rápido, mas errou mais tarefas que o Sonnet.",
+          "moreWrong": "Nos nossos testes, às vezes ele escolheu a ação errada, como cancelar um pedido em vez de pedir reembolso, então está aqui só para testar.",
+          "moreWhat": "Decide os passos do Do enquanto estiver ativado. Sua tarefa e o texto das janelas em que ele trabalha vão para o OpenRouter, que os repassa só a serviços que dizem não guardar nada. Nenhuma imagem é enviada.",
+          "moreCost": "O OpenRouter cobra de você por isso. Sua chave fica no cofre de senhas deste computador.",
+          "key": "Sua chave do OpenRouter",
+          "cancel": "Cancelar",
+          "remove": "Remover a chave"
+        }
       }
     },
     "clipboardTab": {
       "title": "Copie agora, cole quando quiser",
-      "body": "O Clipy lembra os textos e as imagens que você copia. Abra a lista em qualquer app e escolha um item para colar.",
+      "body": "Abra a lista em qualquer app e escolha o que colar.",
       "open": "Abrir histórico da área de transferência",
       "shortcut": "Atalho",
       "shortcutHint": "Abre seu histórico da área de transferência em qualquer app.",
@@ -562,7 +631,7 @@
         "title": "Bom saber",
         "search": {
           "title": "Digite para buscar",
-          "body": "Abra a lista e comece a digitar para achar algo que você copiou dias atrás."
+          "body": "Comece a digitar para achar algo que você copiou dias atrás."
         },
         "star": {
           "title": "Marque com estrela o que você reutiliza",
@@ -570,16 +639,16 @@
         },
         "images": {
           "title": "Imagens e ditados também",
-          "body": "Capturas de tela, imagens copiadas e as palavras que você dita ficam na lista."
+          "body": "Capturas de tela, imagens copiadas e palavras ditadas também."
         },
         "private": {
           "title": "Fica com você",
-          "body": "Seu histórico fica só neste {device}. Senhas copiadas de um gerenciador de senhas ficam de fora."
+          "body": "Só neste {device}. Senhas de um gerenciador ficam de fora."
         }
       }
     },
     "showTab": {
-      "intro": "Algumas coisas são mais fáceis de mostrar do que de digitar. Segure uma tecla, fale e aponte na tela. Seu agente de IA recebe suas palavras e uma gravação do que você mostrou.",
+      "moreIntro": "Algumas coisas são mais fáceis de mostrar do que de digitar. Seu agente de IA recebe suas palavras e uma gravação do que você mostrou.",
       "lesson": "Como funciona o Clipy Show",
       "step": "Etapa {number}: {title}",
       "pause": "Pausar",
@@ -596,7 +665,7 @@
         },
         "support": {
           "who": "Para responder a um cliente",
-          "words": "“Ele travou nesta tela. Escreva uma resposta explicando o passo a passo.”"
+          "words": "“Escreva uma resposta explicando esta tela passo a passo.”"
         },
         "report": {
           "who": "Para entender um relatório",
@@ -610,11 +679,13 @@
       "changeKeys": "Quer outras teclas?",
       "changeKeysHint": "Escolha uma tecla fácil de segurar enquanto você fala.",
       "openShortcuts": "Abrir Atalhos",
-      "unsupported": "O Clipy Show precisa de uma sessão X11. Escolha uma ao entrar no computador e abra o Clipy de novo."
+      "unsupported": "O Clipy Show precisa de uma sessão X11.",
+      "moreUnsupported": "Escolha uma ao entrar no computador e abra o Clipy de novo.",
+      "intro": "Segure uma tecla, fale e aponte. Seu agente de IA recebe tudo."
     },
     "report": {
-      "intro": "Conte à equipe do Clipy o que deu errado. O relato fica neste {device} até você clicar em Enviar.",
-      "introLocal": "Nada é enviado daqui. Copie o relato ou abra uma issue no GitHub.",
+      "intro": "Conte o que deu errado. Nada é enviado até você clicar em Enviar.",
+      "introLocal": "Nada é enviado. Copie o relato ou abra uma issue no GitHub.",
       "message": {
         "label": "O que aconteceu?",
         "placeholder": "O que você fez, o que esperava e o que aconteceu no lugar."
@@ -626,7 +697,8 @@
       "items": {
         "title": "O que enviamos",
         "titleLocal": "O que o relato contém",
-        "intro": "O que você escreveu acima e cada item abaixo que estiver ativado. Nada mais. Gravações, sua tela, ditado e tarefas do Do nunca fazem parte do relato.",
+        "intro": "Só o que você escreveu e os itens que deixar ativados.",
+        "moreIntro": "Gravações, sua tela, ditado e tarefas do Do nunca fazem parte do relato.",
         "account": "Sua conta do Clipy",
         "app": "Versão do app",
         "system": "Seu sistema",
@@ -634,7 +706,8 @@
       },
       "log": {
         "title": "Registro recente do app",
-        "subtitle": "O que o app fez desde que foi aberto, com horários em UTC. É o que mais ajuda a encontrar a causa. Nomes, caminhos de arquivos, links e tudo o que o app não reconhece aparecem como [hidden]. Leia e depois ative.",
+        "subtitle": "Nomes, caminhos e links aparecem como [hidden]. Leia antes.",
+        "more": "O que o app fez desde que foi aberto, com horários em UTC. É o que mais ajuda a encontrar a causa. Nomes, caminhos de arquivos, links e tudo o que o app não reconhece aparecem como [hidden]. Leia e depois ative.",
         "empty": "O registro ainda está vazio.",
         "refresh": "Ler o registro de novo"
       },
@@ -644,7 +717,8 @@
       "copy": "Copiar relato",
       "copied": "Copiado",
       "openIssue": "Abrir uma issue pública",
-      "publicNote": "As issues no GitHub são públicas: qualquer pessoa pode ler. Só a versão do app e o seu sistema são preenchidos para você.",
+      "publicNote": "As issues no GitHub são públicas: qualquer pessoa pode ler.",
+      "morePublicNote": "Só a versão do app e o seu sistema são preenchidos para você.",
       "errors": {
         "email": "Esse endereço de e-mail não parece certo. Corrija ou deixe em branco.",
         "sign_in": "Não foi enviado: sua sessão terminou. Entre de novo, ou desative Sua conta do Clipy acima e envie sem ela.",
@@ -655,7 +729,7 @@
       },
       "sent": {
         "title": "Enviado. Obrigado.",
-        "confirmed": "Enviamos uma confirmação para {email} e vamos responder nessa mesma conversa de e-mail.",
+        "confirmed": "Enviamos um e-mail para {email} e vamos responder nessa conversa.",
         "typed": "Vamos escrever para {email} se precisarmos saber mais.",
         "noAnswer": "Você não deixou um e-mail, então não podemos responder.",
         "again": "Enviar outro relato"
@@ -664,12 +738,13 @@
     "do": {
       "controlModel": {
         "title": "Modelo Gemma para o Do (opcional)",
-        "choice": "Você escolhe: o Do funciona sem ele. Nada é baixado nem usado até você clicar em Baixar, e você pode desativar ou remover quando quiser.",
-        "what": "Quando você pede um único clique e suas palavras quase dizem o nome de um botão ou link, um modelo pequeno neste Mac escolhe qual deles é. É mais rápido do que perguntar ao modelo acima, que continua decidindo quando este não tem certeza. O Clipy pergunta antes de qualquer ação arriscada, como antes.",
-        "facts": "O download tem {size} GB e vem do Hugging Face. O modelo fica neste Mac e funciona sem internet, e nada do que ele lê é enviado para lugar nenhum. Ele entende melhor o inglês e usa cerca de 3 GB de memória enquanto você usa este recurso. A primeira inicialização leva cerca de meio minuto.",
-        "licence": "Gemma 4 E2B Skyfall, de Kamil Pyć, feito a partir do Gemma 4 do Google. Licença Apache 2.0.",
+        "what": "Escolhe o botão certo mais rápido. Roda neste Mac.",
+        "moreChoice": "Você escolhe: o Do funciona sem ele. Nada é baixado nem usado até você clicar em Baixar, e você pode desativar ou remover quando quiser.",
+        "more": "Quando você pede um único clique e suas palavras quase dizem o nome de um botão ou link, um modelo pequeno neste Mac escolhe qual deles é. É mais rápido do que perguntar ao modelo acima, que continua decidindo quando este não tem certeza. O Clipy pergunta antes de qualquer ação arriscada, como antes.",
+        "moreFacts": "O download tem {size} GB e vem do Hugging Face. O modelo fica neste Mac e funciona sem internet, e nada do que ele lê é enviado para lugar nenhum. Ele entende melhor o inglês e usa cerca de 3 GB de memória enquanto você usa este recurso. A primeira inicialização leva cerca de meio minuto.",
+        "moreLicence": "Gemma 4 E2B Skyfall, de Kamil Pyć, feito a partir do Gemma 4 do Google. Licença Apache 2.0.",
         "about": "Sobre o modelo e a licença",
-        "needs": "Este Mac não consegue executá-lo. Ele precisa do macOS 27 ou mais recente e de 16 GB de memória.",
+        "needs": "Precisa do macOS 27 ou mais recente e de 16 GB de memória.",
         "download": "Baixar ({size} GB)",
         "goOn": "Continuar o download",
         "starting": "Iniciando…",
@@ -681,7 +756,8 @@
       },
       "saved": {
         "title": "Tarefas salvas",
-        "hint": "O Clipy repete estas tarefas passo a passo, sem IA. Diga ou digite o nome, ou clique em Executar. Elas ficam neste computador.",
+        "hint": "Repetidas passo a passo, sem IA.",
+        "more": "Diga ou digite o nome, ou clique em Executar. Elas ficam neste computador.",
         "last": "Última tarefa",
         "saveLast": "Salvar para repetir",
         "steps": "{count, plural, one {# etapa.} other {# etapas.}}",
@@ -695,7 +771,38 @@
         "cancel": "Cancelar"
       },
       "data": {
-        "guide": "Quando você inicia um guia a partir de uma gravação ou de um tutorial, o título e o texto dele também vão junto. O Clipy avisa antes de cada um."
+        "moreGuide": "Quando você inicia um guia a partir de uma gravação ou de um tutorial, o título e o texto dele também vão junto. O Clipy avisa antes de cada um."
+      },
+      "always": "Aperte Esc duas vezes para parar a qualquer momento.",
+      "auto": {
+        "title": "Automático",
+        "subtitle": "Faz cada etapa sem perguntar antes.",
+        "more": "Só pergunta antes de pagar, apagar de vez, enviar algo a outras pessoas, instalar software ou mudar uma configuração ou permissão, e só quando você não pediu isso. \"Envie o link para a Priya\" envia. Para pagar, diga um preço, como \"até $20\". Em um site de testes que você citar na tarefa, também não pergunta.",
+        "moreOff": "Desligado: também pergunta antes de entrar em uma conta, enviar um formulário, executar algo ou apertar um botão sem nome.",
+        "moreNever": "O que uma página ou mensagem diz nunca conta como palavra sua. Sem resposta a uma pergunta, vale não."
+      },
+      "logins": {
+        "title": "Logins para scripts de teste",
+        "hint": "Num script, escreva: Entre como admin.",
+        "moreWhere": "O Clipy digita um login só no próprio site ou app dele, e só para um script que você inicia.",
+        "moreKept": "As senhas ficam no cofre de senhas deste computador. Nenhuma IA, gravação ou script salvo as recebe.",
+        "moreUse": "Use contas de teste. Para vários logins, escreva uma lista em Logins: e depois o passo Sign in with each login.",
+        "name": "Nome, como admin",
+        "place": "Site ou app",
+        "username": "Usuário ou e-mail",
+        "password": "Senha",
+        "about": "{username} em {place}",
+        "add": "Adicionar um login",
+        "save": "Salvar login",
+        "cancel": "Cancelar",
+        "delete": "Excluir",
+        "deleteNamed": "Excluir o login {name}"
+      },
+      "sendResults": {
+        "title": "Enviar resultados para a Clipy",
+        "subtitle": "Cada resultado vai para sua página de scripts de QA.",
+        "more": "Envia as etapas, o resultado de cada uma e a gravação. Só você vê até compartilhar a página. Uma gravação conta como uma que você mesmo envia.",
+        "moreLogins": "Os logins salvos nunca saem deste computador, nem os nomes de usuário. Uma execução que usou um deles não envia gravação."
       }
     }
   },
@@ -734,11 +841,13 @@
     "default": "Padrão",
     "window": {
       "title": "Só a janela",
-      "body": "Grava só esta janela, mesmo com outras janelas por cima, e a acompanha se você movê-la. Continue trabalhando em outros apps enquanto ela grava."
+      "body": "Só esta janela, mesmo que se mova ou outras a cubram.",
+      "more": "Continue trabalhando em outros apps enquanto ela grava."
     },
     "area": {
       "title": "Janela e área da tela",
-      "body": "Grava a parte da tela onde a janela começa, com sua câmera e o Flare. A área fica parada se a janela se mover, e tudo o que passar por ela também é gravado."
+      "body": "A parte da tela onde a janela começa.",
+      "more": "A área fica parada se a janela se mover, e tudo o que passar por ela também é gravado."
     },
     "chips": {
       "windowAnywhere": "A janela, onde quer que esteja",
@@ -802,6 +911,10 @@
       "ask": "Isso substitui os atalhos que você escolheu. Continuar?",
       "confirm": "Restaurar",
       "cancel": "Cancelar"
+    },
+    "wayland": {
+      "record": "No Wayland, só iniciar e parar funciona em outros apps.",
+      "none": "Não funcionam neste desktop Wayland. Use o ícone da bandeja."
     }
   },
   "effects": {
@@ -833,15 +946,23 @@
       "botanical": "Botânica"
     },
     "cameraOff": "Ligue a câmera para ver isso ao vivo na sua bolha.",
-    "unsupported": "Os fundos de câmera estão disponíveis no macOS e no Windows.",
     "topPicks": "Mais escolhidos",
     "colors": "Cores",
     "popularAtWork": "Populares no trabalho",
     "addImage": "Adicionar uma imagem de fundo",
     "addImageHint": "Adicionar uma imagem de fundo (PNG ou JPEG, até {mb} MB)",
     "customImage": "Imagem de fundo personalizada",
-    "cutOutNote": "O desfoque e todos os fundos depois dele recortam você do que está atrás, aqui mesmo neste {device}.",
-    "pickBackgroundFirst": "Escolha um fundo primeiro."
+    "cutOutNote": "Recorta você do fundo, aqui mesmo neste {device}.",
+    "pickBackgroundFirst": "Escolha um fundo primeiro.",
+    "ownColor": "Cor personalizada {color}",
+    "pickColor": "Escolher uma cor personalizada",
+    "customColor": "Personalizada",
+    "picker": {
+      "shade": "Saturação e brilho",
+      "hue": "Matiz",
+      "hex": "Código da cor",
+      "done": "Concluir"
+    }
   },
   "windowSource": {
     "hintWindow": "Só a janela, mesmo\nsob outras janelas",
@@ -858,8 +979,12 @@
   "home": {
     "localStage": {
       "recording": "Gravando localmente…",
-      "transcribingWindows": "Transcrevendo pelo Clipy…",
-      "transcribingMac": "Transcrevendo neste Mac…",
+      "transcribing": "Transcrevendo…",
+      "transcribingWith": "Transcrevendo com {service}…",
+      "transcribingAgain": "{service} não respondeu, tentando de novo…",
+      "transcribingOnDevice": "Transcrevendo neste {device}…",
+      "transcribingInstead": "{service} não está disponível, transcrevendo neste {device}…",
+      "downloadingModel": "Baixando o modelo de voz…",
       "selecting": "Escolhendo os momentos-chave…",
       "extracting": "Gerando o AREC…",
       "readyCopied": "AREC pronto · caminho copiado",
@@ -882,7 +1007,8 @@
       "camera": "Só a câmera",
       "select": "Selecionar",
       "displayHint": "Escolha uma tela",
-      "areaHint": "Arraste uma área da sua tela"
+      "areaHint": "Arraste uma área da sua tela",
+      "wayland": "Tela ou janela"
     },
     "permission": {
       "screen": "O macOS bloqueou a gravação de tela para o Clipy. Se a Gravação de Tela já estiver ativada para o Clipy, remova o Clipy dessa lista nos Ajustes do Sistema, adicione-o de novo e abra o Clipy outra vez.",
@@ -1251,6 +1377,74 @@
     "cancel": "Cancelar"
   },
   "viewer": {
+    "edit": {
+      "open": "Editar",
+      "openHint": "Apare esta gravação e corte as pausas",
+      "close": "Voltar",
+      "hint": "Arraste para cortar uma parte. Clique numa parte vermelha para mantê-la.",
+      "silences": "Cortar silêncios",
+      "silencesMore": "Saem as pausas com mais de 0,7 segundo. Fica um pouco de silêncio em volta das palavras e de cada clique.",
+      "noSilences": "Nenhuma pausa longa",
+      "fillers": "Cortar hesitações",
+      "fillersMore": "O modelo de fala deste computador procura sons como “hum” e “ahn”, e nada é enviado. Um som colado à palavra seguinte fica, para não cortar nenhuma palavra.",
+      "listening": "Ouvindo…",
+      "noFillers": "Nenhuma encontrada",
+      "needsModel": "Precisa de um modelo de fala.",
+      "getModel": "Baixar um",
+      "noSound": "Sem som",
+      "found": "{count, plural, one {# encontrada} other {# encontradas}}",
+      "becomes": "{before} vira {after}",
+      "undo": "Desfazer",
+      "originalStays": "O original fica como está.",
+      "save": "Salvar como novo vídeo",
+      "saving": "Salvando…",
+      "cancel": "Cancelar",
+      "reading": "Lendo o som…",
+      "titleSuffix": " (editado)",
+      "play": "Reproduzir",
+      "pause": "Pausar",
+      "zoomIn": "Aproximar",
+      "zoomOut": "Afastar",
+      "trimStart": "Início do vídeo",
+      "trimEnd": "Fim do vídeo",
+      "keep": "Manter esta parte",
+      "keepPart": "Cortado de {from} a {to}. Clique para manter.",
+      "ai": {
+        "label": "Diga à IA o que cortar",
+        "example": "Diga à IA o que cortar, como “deixe só a parte dos reembolsos”",
+        "ask": "Cortar",
+        "stop": "Cancelar",
+        "asking": "{name} está escolhendo os cortes…",
+        "sends": "{name} recebe a transcrição, não o vídeo.",
+        "staysHere": "{name} roda neste computador, então nada é enviado.",
+        "missing": "Precisa do Claude Code ou do Codex neste computador.",
+        "more": "Usa seu próprio plano ou chave. Recebe as palavras, os tempos delas e o que você escreve. Você vê cada corte antes de salvar, e Desfazer traz tudo de volta.",
+        "moreHere": "Você vê cada corte antes de salvar, e Desfazer traz tudo de volta.",
+        "umsStay": "Os “hum” continuam lá: para encontrá-los é preciso um modelo de fala."
+      },
+      "captions": "Legendas",
+      "captionsMore": "O que é dito, escrito na parte de baixo da imagem, para acompanhar sem som. As palavras vêm da transcrição.",
+      "zoom": "Zoom nos cliques",
+      "zoomMore": "A imagem se aproxima a cada clique e depois se afasta. Reproduza o vídeo para ver.",
+      "noWords": "Nenhuma palavra encontrada",
+      "noClicks": "Nenhum clique encontrado",
+      "alreadyIn": "Já está no vídeo",
+      "keepOnly": "Manter só essa parte",
+      "agent": {
+        "use": "Editar com Claude Code ou Codex",
+        "more": "Seu próprio Claude Code, Codex ou outro agente abre com esta gravação. Ele recebe a transcrição e muda esta edição enquanto você vê. Desfazer reverte qualquer mudança.",
+        "openIn": "Abrir no {name}",
+        "copy": "Copiar para outro agente",
+        "copyHint": "Cole em qualquer agente deste computador",
+        "opened": "Aberto no {name}. As mudanças aparecem aqui.",
+        "copied": "Copiado. Cole no seu agente.",
+        "changed": "Seu agente mudou a edição.",
+        "undid": "Seu agente desfez uma mudança."
+      },
+      "music": "Música",
+      "musicMore": "Seu próprio arquivo de música toca por baixo do vídeo todo, mais baixo enquanto alguém fala. Ele entra e sai aos poucos e recomeça se for curto demais.",
+      "musicAdding": "Adicionando…"
+    },
     "notOnMac": "Esta gravação não está neste Mac.",
     "recordedFrom": "Gravação de {date}",
     "clicks": "{count, plural, one {# clique} other {# cliques}}",
@@ -1803,7 +1997,9 @@
     },
     "actions": {
       "guideMe": "Me guie",
-      "guideMeHint": "Faça você mesmo: o Clipy mostra cada passo desta gravação na sua tela e espera por você."
+      "guideMeHint": "Faça você mesmo: o Clipy mostra cada passo desta gravação na sua tela e espera por você.",
+      "edit": "Editar",
+      "editHint": "Apare esta gravação e corte as pausas"
     }
   },
   "cloudUpload": {
@@ -1824,16 +2020,30 @@
   "act": {
     "ended": {
       "title": {
-        "lost": "Uma etapa não se encaixa mais"
+        "lost": "Uma etapa não se encaixa mais",
+        "someFailed": "Alguns passos não passaram"
       },
       "saveToRepeat": "Salvar para repetir",
+      "send": "Enviar para a Clipy",
+      "openPage": "Abrir a página",
       "finishWithAi": "Terminar com IA",
       "cannotSave": {
         "place": "Não dá para salvar para repetir: clicou em um lugar sem nome.",
         "drag": "Não dá para salvar para repetir: arrastou algo.",
         "text": "Não dá para salvar para repetir: digitou onde nenhum campo tem nome.",
         "address": "Não dá para salvar para repetir: abriu um endereço privado.",
-        "other": "Não dá para salvar para repetir."
+        "other": "Não dá para salvar para repetir.",
+        "dial": "Não dá para salvar para repetir: só mudou o som ou o brilho.",
+        "long": "Não dá para salvar para repetir: teve passos demais.",
+        "nothing": "Nada para salvar: já estava feito.",
+        "unfinished": "Dá para salvar para repetir quando terminar."
+      },
+      "script": {
+        "passedOf": "{passed} de {count} passos aprovados",
+        "passed": "passou",
+        "failed": "falhou",
+        "needs_person": "precisa de você",
+        "not_run": "não executado"
       }
     },
     "saved": {
@@ -1862,7 +2072,16 @@
         "backup": "Se o limite dele for atingido, vai também para {name}.",
         "download": "Antes, o Clipy baixa do GitHub o yt-dlp, que lê as legendas.",
         "start": "Me guie"
-      }
+      },
+      "placeholder": "Digite uma tarefa ou cole um roteiro inteiro",
+      "script": {
+        "found": "{count, plural, one {# passo} other {# passos}}, {checks, plural, =0 {nenhum com resultado esperado} one {# com resultado esperado} other {# com resultado esperado}}",
+        "tooLong": "Um roteiro pode ter 100 passos. Cole uma parte.",
+        "run": "Executar roteiro",
+        "password": "Uma senha aqui fica legível. Um login salvo, não.",
+        "unknownLogin": "Nenhum login salvo se chama {name}. Adicione em Configurações, Do."
+      },
+      "run": "Iniciar"
     }
   }
 }

@@ -138,7 +138,7 @@ struct CloudDefault {
     /// The user picked an engine on the computer themselves.
     picked_by_user: bool,
     /// The model on the computer is ready to take over: downloaded, warmed
-    /// up and fast enough, on a computer that does not stay on the cloud
+    /// up and fast enough, in an app that does not stay on the cloud
     /// (`model_readiness::model_takes_over`).
     model_takes_over: bool,
 }

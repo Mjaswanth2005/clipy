@@ -32,6 +32,7 @@ import {
   type RecordingStateDto,
 } from "../lib/bridge";
 import { formatHotkey } from "../lib/hotkey";
+import { PenColorPicker, READY_PEN_COLORS } from "../components/PenColorPicker";
 
 /** What can press a dock button: the pointer, a key, or assistive tech's click. */
 type DockPress =
@@ -79,6 +80,7 @@ type HudTip = { text: string; y: number };
 
 export default function StopControls() {
   const t = useTranslations("desktop.stop");
+  const tEffects = useTranslations("desktop.effects");
   const [state, setState] = useState<RecordingStateDto | null>(null);
   const [localMode, setLocalMode] = useState(false);
   useEffect(() => {
@@ -87,6 +89,10 @@ export default function StopControls() {
   const [countdown, setCountdown] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [annotationColor, setColor] = useState<AnnotationColor>("#ff4d29");
+  const [pickingColor, setPickingColor] = useState(false);
+  const choosePenColor = (color: AnnotationColor) =>
+    void setAnnotationColor(color).then(() => setColor(color)).catch((error) => setActionError(String(error)));
+  const ownPenColor = !READY_PEN_COLORS.includes(annotationColor);
   const [actionShortcuts, setActionShortcuts] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const shortcutHint = (action: string, text: string) => `${text}${actionShortcuts[action] ? ` · ${actionShortcuts[action]}` : ""}`;
@@ -380,6 +386,7 @@ export default function StopControls() {
   // takes every click on the screen, so the dock has to come back with Done.
   useEffect(() => {
     if (flareOn) setCollapsed(false);
+    else setPickingColor(false);
   }, [flareOn]);
 
   useLayoutEffect(() => {
@@ -887,11 +894,28 @@ export default function StopControls() {
                   role="radio"
                   aria-checked={annotationColor === value}
                   aria-label={t("colorPen", { color: t(`colors.${name.toLowerCase() as Lowercase<typeof name>}`) })}
-                  onClick={() => void setAnnotationColor(value).then(() => setColor(value)).catch((error) => setActionError(String(error)))}
+                  onClick={() => choosePenColor(value)}
                   className={`hud-swatch h-7 w-7 rounded-full ${annotationColor === value ? "hud-swatch-active" : ""}`}
                   style={{ backgroundColor: value }}
                 />
               ))}
+              {/* Any other colour. Its middle shows the one in use. */}
+              <button
+                type="button"
+                aria-pressed={ownPenColor}
+                aria-expanded={pickingColor}
+                aria-label={tEffects("pickColor")}
+                onClick={() => setPickingColor((open) => !open)}
+                className={`hud-swatch hud-swatch-any flex h-7 w-7 items-center justify-center rounded-full ${ownPenColor ? "hud-swatch-active" : ""}`}
+              >
+                <span
+                  aria-hidden
+                  className="flex h-4 w-4 items-center justify-center rounded-full text-[13px] font-bold leading-none"
+                  style={{ backgroundColor: ownPenColor ? annotationColor : "#2a2b31" }}
+                >
+                  {ownPenColor ? "" : "+"}
+                </span>
+              </button>
             </div>
             <div
               ref={wedgeRef}
@@ -919,6 +943,7 @@ export default function StopControls() {
               <div className="hud-wedge-knob" style={{ top: `${Math.round((1 - (penWidth - ANNOTATION_WIDTH_MIN) / (ANNOTATION_WIDTH_MAX - ANNOTATION_WIDTH_MIN)) * 100)}%` }} aria-hidden />
             </div>
           </div>
+          {pickingColor && <PenColorPicker value={annotationColor} onChoose={choosePenColor} />}
           <button
             type="button"
             onClick={() => void clearAnnotations().catch((error) => setActionError(String(error)))}

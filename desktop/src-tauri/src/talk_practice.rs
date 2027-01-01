@@ -84,6 +84,12 @@ pub(crate) fn starting(app: &AppHandle, kind: TalkKind) {
     }
 }
 
+/// Whether the take that runs is a lesson's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn running() -> bool {
+    RUNNING.lock().is_some()
+}
+
 /// The key was let go and the words are on their way.
 pub(crate) fn working(app: &AppHandle) {
     let running = *RUNNING.lock();

@@ -37,6 +37,7 @@ pub struct ScreenStreamStats {
     status: [AtomicU64; 6],
     /// No status attachment, or a value outside the six known ones.
     status_other: AtomicU64,
+    dropped_frames: AtomicU64,
     stop_error: Mutex<Option<(i64, String)>>,
 }
 
@@ -48,6 +49,7 @@ impl ScreenStreamStats {
             frames_without_image: AtomicU64::new(0),
             status: Default::default(),
             status_other: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
             stop_error: Mutex::new(None),
         }
     }
@@ -65,6 +67,11 @@ impl ScreenStreamStats {
             Some(counter) => counter.fetch_add(1, Ordering::Relaxed),
             None => self.status_other.fetch_add(1, Ordering::Relaxed),
         };
+    }
+
+    /// A frame with an image that found the recording loop's queue full.
+    pub fn note_dropped_frame(&self) {
+        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `stream:didStopWithError:`. The first error is kept: anything after
@@ -88,6 +95,7 @@ impl ScreenStreamStats {
             stop_error_domain: stop_error.map(|(_, domain)| domain),
             rejected_frames,
             rescaled_frames,
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
         }
     }
 }
@@ -124,6 +132,8 @@ pub struct ScreenCaptureReport {
     pub rejected_frames: u64,
     /// Frames whose size differed from the stream's and were scaled to fit.
     pub rescaled_frames: u64,
+    /// Frames lost because the recording loop had fallen behind.
+    pub dropped_frames: u64,
 }
 
 impl ScreenCaptureReport {
@@ -141,6 +151,7 @@ impl ScreenCaptureReport {
             "frame_status": status,
             "rejected_frames": self.rejected_frames,
             "rescaled_frames": self.rescaled_frames,
+            "dropped_frames": self.dropped_frames,
         });
         if let Some(code) = self.stop_error_code {
             value["stop_error_code"] = json!(code);
@@ -168,6 +179,7 @@ impl ScreenCaptureReport {
             ("sck_status_other", json!(self.frame_status_other)),
             ("rejected_video_frames", json!(self.rejected_frames)),
             ("rescaled_video_frames", json!(self.rescaled_frames)),
+            ("dropped_video_frames", json!(self.dropped_frames)),
         ];
         for (key, count) in STATUS_KEYS.iter().zip(self.frame_status) {
             out.push((*key, json!(count)));
@@ -202,6 +214,7 @@ mod tests {
         stats.note_screen_buffer(false, Some(2));
         stats.note_screen_buffer(false, None);
         stats.note_screen_buffer(false, Some(42));
+        stats.note_dropped_frame();
         let report = stats.report(3, 4);
         assert_eq!(report.screen_buffers, 5);
         assert_eq!(report.frames_without_image, 4);
@@ -209,6 +222,8 @@ mod tests {
         assert_eq!(report.frame_status_other, 2);
         assert_eq!(report.rejected_frames, 3);
         assert_eq!(report.rescaled_frames, 4);
+        assert_eq!(report.dropped_frames, 1);
+        assert_eq!(report.to_json()["dropped_frames"], 1);
         assert_eq!(report.pixel_format, Some("420v"));
         assert_eq!(report.stop_error_code, None);
     }

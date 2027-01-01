@@ -289,6 +289,7 @@ async fn a_backup_that_cannot_go_on_is_named_with_the_first() {
             PlannerConfig::CodexCli {
                 path: Some(missing),
                 model: None,
+                slower: false,
             },
             "Claude's limit is reached, and Codex could not go on. Codex was not found on this computer.",
         ),

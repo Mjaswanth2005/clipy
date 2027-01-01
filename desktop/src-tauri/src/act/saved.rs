@@ -23,8 +23,8 @@ const FILL_HEIGHTS: (f64, f64) = (152.0, 72.0);
 const TEXTS_SHOWN: usize = 4;
 pub(super) const STATEMENT: &str = "No AI was used: Clipy repeated the steps of a task saved on this computer, so nothing about the windows it worked in was sent to a model.";
 
-/// What the last run did, until the next one ends. Only in memory, and it
-/// has no typed text in it.
+/// What the last run that can be saved did, until the next one. Only in
+/// memory, and it has no typed text in it.
 static DRAFT: Mutex<Option<Draft>> = parking_lot::const_mutex(None);
 /// The saved task that stopped at a step, for "Finish with AI".
 static REST: Mutex<Option<Rest>> = parking_lot::const_mutex(None);
@@ -73,6 +73,12 @@ fn all(app: &AppHandle) -> Vec<SavedTask> {
     tasks(app).map(|tasks| tasks.list()).unwrap_or_default()
 }
 
+/// The name of the saved script with these steps (`Script::mark`).
+pub(super) fn script_called(app: &AppHandle, mark: &str) -> Option<String> {
+    let found = all(app).into_iter().find(|task| task.script().is_some_and(|s| s.mark() == mark));
+    found.map(|task| task.name)
+}
+
 /// Can one be started now, whatever is still missing for a task with an AI?
 pub(super) fn may_run(app: &AppHandle) -> bool {
     check_here(app).is_ok() && !all(app).is_empty()
@@ -96,8 +102,19 @@ pub(crate) fn forget(app: &AppHandle) -> bool {
     tasks(app).is_none_or(|tasks| tasks.delete_all().is_ok())
 }
 
+/// Keeps how a saved script was done this time. The next run is quicker with
+/// it, and as good without.
+pub(super) fn learn(app: &AppHandle, id: &str, draft: &Draft) {
+    if let Some(Err(error)) = tasks(app).map(|tasks| tasks.learn(id, draft)) {
+        tracing::warn!("Do: a saved script was not brought up to date: {error}");
+    }
+}
+
 /// Starts it, or asks for its texts first.
 pub(super) async fn run(app: &AppHandle, task: SavedTask, said_at: Option<Instant>, target: Option<PasteTarget>) -> Result<(), String> {
+    if let Some(script) = task.script() {
+        return super::script::begin(app, script.clone(), Some((task.id.clone(), task.name.clone())), said_at, target).await;
+    }
     let fields = task.asks();
     if fields.is_empty() {
         return begin(app, Repeating { task, texts: Vec::new() }, said_at, target).await;
@@ -120,7 +137,7 @@ async fn begin(app: &AppHandle, repeating: Repeating, said_at: Option<Instant>, 
     config.said_at = said_at;
     let Repeating { task, texts } = repeating.clone();
     let name = task.name.clone();
-    launch(app, name, mode, None, Some(repeating), move || {
+    launch(app, name, mode, None, Some(repeating), None, move || {
         clipy_local_act::repeat(&task, texts, config).ok_or_else(|| t("errors.doSavedText"))
     })
     .await
@@ -135,7 +152,9 @@ pub(super) fn done(draft: Option<Draft>, why: Option<Unsaveable>) -> Saving {
         (None, Some(why)) => Saving::Cannot(why),
         (None, None) => Saving::No,
     };
-    *DRAFT.lock() = draft;
+    if draft.is_some() {
+        *DRAFT.lock() = draft;
+    }
     saving
 }
 
@@ -273,16 +292,25 @@ pub async fn act_task_name(app: AppHandle) -> Result<(), String> {
             secret: text.secret,
         });
         Form::Save {
-            name: first_name(&draft.task),
+            name: name_of(draft),
             texts: texts.collect(),
         }
     };
     let behind = crate::clipboard_history::frontmost_target();
+    // What the person says while they type a name is no task.
+    crate::do_mode::leave();
     show(&app, form, behind)?;
     if !running() {
         overlay::set(&app, None);
     }
     Ok(())
+}
+
+fn name_of(draft: &Draft) -> String {
+    match draft.script() {
+        Some(script) => first_name(&super::script::title(script)),
+        None => first_name(&draft.task),
+    }
 }
 
 /// A name to begin with: the task, up to where a name gets too long.
@@ -368,7 +396,10 @@ pub async fn get_saved_tasks(app: AppHandle) -> SavedTasksDto {
     };
     SavedTasksDto {
         tasks: all(&app).into_iter().map(dto).collect(),
-        last: DRAFT.lock().as_ref().map(|draft| draft.task.clone()),
+        last: DRAFT.lock().as_ref().map(|draft| match draft.script() {
+            Some(_) => name_of(draft),
+            None => draft.task.clone(),
+        }),
     }
 }
 

@@ -267,6 +267,9 @@ fn show(app: &AppHandle, phase: Phase, line: String, failed: Option<String>) {
         again_at_ms: None,
         saving: super::saved::Saving::No,
         finish: false,
+        script: Vec::new(),
+        sending: super::results::Sending::No,
+        worth_a_look: false,
     });
     overlay::set(
         app,

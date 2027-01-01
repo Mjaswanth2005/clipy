@@ -1,13 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { rgbToHex } from "./color";
+import { isMacOS, isWindows } from "./platform";
 
 export type CameraEffects = {
   background: "original" | "blur" | "remove";
   canvas: "transparent" | "ink" | "cream" | "sunset" | "aurora" | "dunes" | "studio" | "custom" | "solid";
   /** The colour behind the cut-out when `canvas` is "solid". */
   canvasRgb?: [number, number, number];
-  frame: "none" | "coral" | "white" | "amber" | "geometric" | "confetti" | "botanical";
+  frame: "none" | "coral" | "white" | "amber" | "geometric" | "confetti" | "botanical" | "solid";
+  /** The frame's colour when `frame` is "solid". */
+  frameRgb?: [number, number, number];
 };
+
+/** The ready-made background colours besides Ink and Cream, left to right, top to bottom. */
+export const SOLID_COLORS = [
+  "#d6e2f7", "#2f6bd0", "#f7d8d6", "#c53a25", "#3e7f5a",
+  "#26282d", "#c9c7f2", "#6558ea", "#f6e4b3", "#eea63a",
+  "#b8bac1",
+] as const;
+export const READY_BACKGROUND_COLORS: readonly string[] = SOLID_COLORS;
+
+/** Linux has no person model, so there is nothing to put a background behind
+ *  or a frame around. The controls are left out there. */
+export const cameraBackgroundsSupported = isMacOS || isWindows;
+/** Largest custom background image, in MB. */
+export const MAX_BACKGROUND_MB = 8;
 
 export const DEFAULT_CAMERA_EFFECTS: CameraEffects = { background: "original", canvas: "transparent", frame: "none" };
 export const getCameraEffects = () => invoke<CameraEffects>("get_camera_effects");
@@ -20,4 +38,10 @@ export const onCameraEffectsChanged = (callback: (effects: CameraEffects) => voi
 export const onCameraEffectsError = (callback: (message: string) => void) =>
   listen<string>("camera-effects-error", (event) => callback(event.payload));
 
+/** Each frame's colour, or its main one. "solid" has the person's own. */
 export const cameraFrameColors = { none: "transparent", coral: "#FF4D29", white: "#EEF0F5", amber: "#FFB020", geometric: "#5783e1", confetti: "#896bda", botanical: "#447852" };
+/** The frames that are one plain colour. */
+export const READY_FRAME_COLORS: readonly string[] = [cameraFrameColors.coral, cameraFrameColors.white, cameraFrameColors.amber].map((hex) => hex.toLowerCase());
+export function cameraFrameColor({ frame, frameRgb }: Pick<CameraEffects, "frame" | "frameRgb">): string {
+  return frame === "solid" ? rgbToHex(frameRgb ?? [0, 0, 0]) : cameraFrameColors[frame];
+}

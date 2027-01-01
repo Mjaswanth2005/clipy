@@ -7,7 +7,10 @@ use clipy_local_edition::transcript::NO_SPEECH_GAP;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+
+/// Tells an open viewer to show its edit screen.
+const EVENT_EDIT: &str = "local-viewer:edit";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,7 +144,16 @@ pub(crate) fn read_in_dir(dir: &Path, id: &str) -> Result<LocalRecordingDto> {
 }
 
 pub fn show<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<()> {
-    open_window(app, id, false)
+    open_window(app, id, "")
+}
+
+/// The same window, on its edit screen.
+fn show_editing<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<()> {
+    let label = format!("viewer-{id}");
+    if app.get_webview_window(&label).is_some() {
+        app.emit_to(&label, EVENT_EDIT, ())?;
+    }
+    open_window(app, id, "&edit=1")
 }
 
 /// Opened by the app itself when processing finished, rather than by the
@@ -149,10 +161,10 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<()> {
 /// strip on a window the user asked for would be offering to turn off
 /// something they did not experience.
 pub fn show_automatically<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<()> {
-    open_window(app, id, true)
+    open_window(app, id, "&auto=1")
 }
 
-fn open_window<R: Runtime>(app: &AppHandle<R>, id: &str, automatic: bool) -> Result<()> {
+fn open_window<R: Runtime>(app: &AppHandle<R>, id: &str, options: &str) -> Result<()> {
     // Validates the id and confirms the folder exists before a window opens.
     read(app, id)?;
     let label = format!("viewer-{id}");
@@ -162,11 +174,10 @@ fn open_window<R: Runtime>(app: &AppHandle<R>, id: &str, automatic: bool) -> Res
         window.set_focus()?;
         return Ok(());
     }
-    let auto = if automatic { "&auto=1" } else { "" };
     let window = WebviewWindowBuilder::new(
         app,
         &label,
-        WebviewUrl::App(format!("index.html#viewer?id={id}{auto}").into()),
+        WebviewUrl::App(format!("index.html#viewer?id={id}{options}").into()),
     )
     .title(crate::i18n::t("windowTitles.localRecording"))
     .inner_size(1200.0, 780.0)
@@ -175,6 +186,13 @@ fn open_window<R: Runtime>(app: &AppHandle<R>, id: &str, automatic: bool) -> Res
     .center()
     .build()
     .context("open viewer window")?;
+    // The page of a window that is closed gets no chance to say so.
+    let closed = id.to_string();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            super::edit::live::show_local_edit(closed.clone(), None);
+        }
+    });
     window.set_focus().ok();
     Ok(())
 }
@@ -206,8 +224,9 @@ pub fn read_local_recording(app: AppHandle, id: String) -> Result<LocalRecording
 }
 
 #[tauri::command]
-pub async fn show_local_viewer(app: AppHandle, id: String) -> Result<(), String> {
-    show(&app, &id).map_err(|e| format!("{e:#}"))
+pub async fn show_local_viewer(app: AppHandle, id: String, edit: Option<bool>) -> Result<(), String> {
+    let opened = if edit.unwrap_or(false) { show_editing(&app, &id) } else { show(&app, &id) };
+    opened.map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(windows)]

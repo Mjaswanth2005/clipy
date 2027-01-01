@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use crate::audio::{detect_silences, duration_sec, slice_secs, SILENCE_MIN_SEC, SILENCE_NOISE_DB};
 use crate::chunking::{
     group_tokens_into_segments, merge_chunk_tokens, plan_chunks, speech_sec_in, to_timeline,
-    trim_to_speech, ChunkPlan, ChunkPlanOptions, ChunkTokenResult, RelativeSegment,
+    tokens_to_words, trim_to_speech, ChunkPlan, ChunkPlanOptions, ChunkTokenResult,
+    RelativeSegment, TimedWord,
 };
 use crate::engine::{PieceAnswer, Recognizer};
 use crate::error::{Result, SttError};
@@ -107,6 +108,27 @@ pub fn transcribe_local_with_words(
     let (key, factory) = engine_for(model, model_dir, words)?;
     cancel.check()?;
     transcribe_pieces_with(pcm, model, factory, Some(&key), progress, cancel)
+}
+
+/// Every word the model hears and when, hesitations ("um") included: what a
+/// video editor needs, where [`transcribe_local`] gives sentences. Empty for a
+/// model that gives no times for its words
+/// ([`LocalModelId::times_words`]).
+pub fn words_local(
+    pcm: &[f32],
+    model: LocalModelId,
+    model_dir: Option<&Path>,
+    progress: &mut dyn FnMut(f64),
+    cancel: &CancelToken,
+) -> Result<Vec<TimedWord>> {
+    let _reading = crate::models::ModelInUse::new(
+        &model_status(model, model_dir).dir,
+        crate::models::ModelUse::Read,
+    );
+    let (key, factory) = engine_for(model, model_dir, &[])?;
+    cancel.check()?;
+    let heard = hear_pieces(pcm, model, factory, Some(&key), progress, cancel)?;
+    Ok(tokens_to_words(&heard.tokens))
 }
 
 /// Starts loading `model` on a worker thread and keeps it warm, so a
@@ -720,7 +742,6 @@ pub(crate) fn transcribe_pieces(
     transcribe_pieces_with(pcm, model, factory, None, progress, cancel)
 }
 
-/// `warm`: reuse the decoder kept for this key, and keep this one after.
 fn transcribe_pieces_with(
     pcm: &[f32],
     model: LocalModelId,
@@ -729,6 +750,37 @@ fn transcribe_pieces_with(
     progress: &mut dyn FnMut(f64),
     cancel: &CancelToken,
 ) -> Result<Transcript> {
+    let heard = hear_pieces(pcm, model, factory, warm, progress, cancel)?;
+    let (tokens, times): (Vec<String>, Vec<f64>) = heard.tokens.into_iter().unzip();
+    let mut segs = group_tokens_into_segments(&tokens, &times);
+    segs.extend(heard.whole_pieces);
+    Ok(Transcript {
+        segments: to_timeline(segs),
+        engine: format!("local:{}", model.as_str()),
+        language: heard.language,
+        gaps: heard.gaps,
+    })
+}
+
+/// What a model answered for a whole recording.
+struct Heard {
+    /// Pieces of words, each with its time in seconds.
+    tokens: Vec<(String, f64)>,
+    /// Text from a model that gives no times for its words.
+    whole_pieces: Vec<RelativeSegment>,
+    language: Option<String>,
+    gaps: Vec<Gap>,
+}
+
+/// `warm`: reuse the decoder kept for this key, and keep this one after.
+fn hear_pieces(
+    pcm: &[f32],
+    model: LocalModelId,
+    factory: Factory,
+    warm: Option<&warm::Key>,
+    progress: &mut dyn FnMut(f64),
+    cancel: &CancelToken,
+) -> Result<Heard> {
     let mut lease = warm.map(warm::Lease::acquire);
     let total = duration_sec(pcm);
     let silences = detect_silences(pcm, SILENCE_NOISE_DB, SILENCE_MIN_SEC);
@@ -896,11 +948,7 @@ fn transcribe_pieces_with(
             "Local transcription failed on every part of this recording.".into(),
         ));
     }
-    let timed = merge_chunk_tokens(&token_pieces);
-    let (tokens, times): (Vec<String>, Vec<f64>) = timed.into_iter().unzip();
-    let mut segs = group_tokens_into_segments(&tokens, &times);
-    segs.extend(whole_pieces);
-    let segments = to_timeline(segs);
+    let tokens = merge_chunk_tokens(&token_pieces);
     gaps.sort_by_key(|g| g.start_ms);
     progress(1.0);
 
@@ -914,9 +962,9 @@ fn transcribe_pieces_with(
             v.into_iter().next().map(|(l, _)| l)
         }
     };
-    Ok(Transcript {
-        segments,
-        engine: format!("local:{}", model.as_str()),
+    Ok(Heard {
+        tokens,
+        whole_pieces,
         language,
         gaps,
     })

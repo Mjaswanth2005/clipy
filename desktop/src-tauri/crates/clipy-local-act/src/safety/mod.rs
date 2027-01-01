@@ -14,10 +14,13 @@
 //! `src/freefall/decide/local.py`, regrouped here by kind. See NOTICE.
 
 mod auto;
+#[cfg(test)]
+mod everyday;
 mod shell;
+mod undo;
 mod words;
 
-pub(crate) use auto::{acts, asks_too, goes_ahead, writes, Around};
+pub(crate) use auto::{acts, goes_ahead, judge_more, orders_in, weighs, writes, Around, Weight};
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -51,6 +54,8 @@ pub enum RiskKind {
     System,
     Close,
     Run,
+    /// Only in the app (`undo.rs`); the shared rules call some of it `Pay`.
+    Cancel,
     UnknownTarget,
     // Refused.
     Password,
@@ -71,6 +76,7 @@ impl RiskKind {
             RiskKind::System => "system",
             RiskKind::Close => "close",
             RiskKind::Run => "run",
+            RiskKind::Cancel => "cancel",
             RiskKind::UnknownTarget => "unknown_target",
             RiskKind::Password => "password",
             RiskKind::SecuritySoftware => "security_software",
@@ -90,6 +96,7 @@ impl RiskKind {
             RiskKind::System => "This changes a permission or a system setting.",
             RiskKind::Close => "This closes something, and unsaved work can be lost.",
             RiskKind::Run => "This can run a command on the computer.",
+            RiskKind::Cancel => "This can cancel something or take money back.",
             RiskKind::UnknownTarget => "Clipy cannot tell what this would land on.",
             RiskKind::Password => "Clipy never types into a password field. The person types it.",
             RiskKind::SecuritySoftware => "This would turn off a protection on this computer.",
@@ -111,6 +118,11 @@ pub struct Classification {
     pub kind: Option<RiskKind>,
     /// One plain sentence for the person. Empty when `risk` is `None`.
     pub why: Cow<'static, str>,
+}
+
+/// For what somebody else has checked already.
+pub(crate) fn nothing_to_ask() -> Classification {
+    NONE
 }
 
 const NONE: Classification = Classification {
@@ -232,7 +244,7 @@ impl Target {
             && self.password.is_none()
     }
 
-    fn names(&self) -> Vec<&str> {
+    pub(crate) fn names(&self) -> Vec<&str> {
         self.name
             .iter()
             .chain(self.alt_names.iter().flatten())
@@ -297,6 +309,7 @@ macro_rules! patterns {
             LazyLock::force(&DIALOG_PATTERNS);
             auto::prepare();
             shell::prepare();
+            undo::prepare();
         }
     };
 }
@@ -348,7 +361,7 @@ fn latin_lookalike(c: char) -> char {
     }
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     let lower = text.nfkc().collect::<String>().to_lowercase();
     let mut out = String::with_capacity(lower.len());
     for c in lower.chars().filter(|c| !invisible(*c)) {
@@ -712,6 +725,22 @@ pub(crate) fn is_one_line(t: &Target) -> bool {
         && (single.contains(&role.as_str()) || search)
 }
 
+/// Who a message goes to stands in it.
+pub(crate) fn is_for_recipients(t: &Target) -> bool {
+    takes_text(t.role.as_deref()) && t.names().iter().any(|n| SEVERAL.is_match(&normalize(n)))
+}
+
+/// Is this what the box is called that a message is written in? It often says
+/// to whom.
+pub(crate) fn names_a_chat(name: &str) -> bool {
+    CHAT_FIELD.is_match(name)
+}
+
+/// Can this command do damage when something runs it?
+pub(crate) fn does_damage(command: &str) -> bool {
+    shell::is_dangerous(command)
+}
+
 /// A box for a search or an address. What it holds is never worth keeping.
 pub(crate) fn is_search_box(t: &Target) -> bool {
     let role = norm_role(t.role.as_deref());
@@ -745,7 +774,7 @@ pub fn is_password(t: &Target) -> bool {
             .any(|n| readings(n).iter().any(|f| PASSWORD_NAME.is_match(f)))
 }
 
-fn is_terminal(t: &Target) -> bool {
+pub(crate) fn is_terminal(t: &Target) -> bool {
     let field = if t.app_is(&EDITORS) {
         &TERMINAL_FIELD
     } else {
@@ -959,6 +988,12 @@ fn untouchable(t: &Target) -> Option<Classification> {
         .flatten()
         .any(|s| OS_PROMPT_TEXT.is_match(&normalize(s)));
     (asks || t.app_is(&OS_PROMPT_APPS)).then(|| refuse(RiskKind::OsPrompt))
+}
+
+/// Is this a place where nothing is typed, not even a login that the person
+/// saved for it?
+pub(crate) fn is_protected(t: &Target) -> bool {
+    untouchable(t).is_some() || t.app_is(&VAULT_APPS) || turns_off_security(t)
 }
 
 fn turns_off_security(t: &Target) -> bool {

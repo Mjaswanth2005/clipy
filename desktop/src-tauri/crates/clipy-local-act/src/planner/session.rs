@@ -35,6 +35,14 @@ const FINISH_IN: Duration = Duration::from_millis(1500);
 /// Then the thread is left for a new one with only what is still needed.
 const MAX_TOKENS: u64 = 100_000;
 
+/// Codex's name for the speed that costs the plan least.
+const STANDARD: &str = "default";
+/// Percent of the plan used: from here on Do goes on at that speed.
+const NEARLY: f64 = 90.0;
+/// What the plan has left is known this soon, or the first question does not
+/// wait for it. It is asked for while the person still speaks.
+const LEFT_IN: Duration = Duration::from_millis(1500);
+
 /// `codexErrorInfo` of a plan, a workspace or a key that is used up.
 const LIMITS: &[&str] = &[
     "usageLimitExceeded",
@@ -67,6 +75,8 @@ pub(super) struct Session {
     effort: Option<String>,
     /// For every thread: the rules, and each tool server of the person's off.
     thread: Value,
+    /// The model and how fast a service, as the thread says.
+    runs: [Option<String>; 2],
     thread_id: String,
     /// Questions this thread has had.
     asked: usize,
@@ -76,8 +86,44 @@ pub(super) struct Session {
     /// All it wrote last, which can be more than was waited for.
     wrote: String,
     tokens: u64,
-    /// When what is used up of the plan can be used again.
+    /// The faster service was chosen here, so it can be given up here.
+    fast: bool,
+    plan: Plan,
+}
+
+/// What Codex says about the person's plan.
+#[derive(Default)]
+struct Plan {
+    /// The question about it that has no answer yet.
+    asked: Option<u64>,
+    /// Percent used, of the hours that count and of the week.
+    used: [f64; 2],
+    /// When what is used up of it can be used again.
     resets: Option<SystemTime>,
+    /// They bought some for when the plan is used up. Codex would go on with
+    /// that without a word.
+    credits: bool,
+}
+
+impl Plan {
+    /// What it leaves out is as it was.
+    fn read(&mut self, limits: &Value) {
+        let windows = ["primary", "secondary"].map(|w| &limits[w]);
+        for (used, now) in self.used.iter_mut().zip(windows) {
+            *used = now["usedPercent"].as_f64().unwrap_or(*used);
+        }
+        let full = |w: &&Value| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0);
+        let full = windows.into_iter().filter(full);
+        self.resets = full.filter_map(|w| at(&w["resetsAt"])).max();
+        let credits = &limits["credits"];
+        if let Some(has) = credits["hasCredits"].as_bool() {
+            self.credits = has && credits["unlimited"] != true;
+        }
+    }
+
+    fn used_to(&self, percent: f64) -> bool {
+        self.used.iter().any(|used| *used >= percent)
+    }
 }
 
 fn limit(error: &Value) -> bool {
@@ -99,10 +145,10 @@ impl Session {
         program: &Path,
         dir: &Path,
         known: &Known,
-        model: Option<String>,
+        ask: (Option<String>, bool),
         system: &str,
     ) -> Option<Session> {
-        let open = Session::set_up(program, dir, known, model, system);
+        let open = Session::set_up(program, dir, known, ask, system);
         timeout(OPEN_IN, open).await.ok()?.ok()
     }
 
@@ -110,7 +156,7 @@ impl Session {
         program: &Path,
         dir: &Path,
         known: &Known,
-        model: Option<String>,
+        (model, slower): (Option<String>, bool),
         system: &str,
     ) -> Result<Session, Broken> {
         // Without the list, tools that are part of the model stay on.
@@ -143,13 +189,15 @@ impl Session {
             model,
             effort,
             thread: Value::Null,
+            runs: [None, None],
             thread_id: String::new(),
             asked: 0,
             busy: false,
             turn: None,
             wrote: String::new(),
             tokens: 0,
-            resets: None,
+            fast: false,
+            plan: Plan::default(),
         };
         let client =
             json!({"name": "clipy", "title": "Clipy", "version": env!("CARGO_PKG_VERSION")});
@@ -159,6 +207,9 @@ impl Session {
         )
         .await?;
         s.send(&json!({"method": "initialized"})).await?;
+        // Its answer comes when it comes.
+        let left = json!({"excludeResetCreditDetails": true});
+        s.plan.asked = Some(s.call("account/rateLimits/read", left).await?);
 
         let cwd = dir.join("empty").display().to_string();
         let config = s.request("config/read", json!({"cwd": cwd})).await?;
@@ -193,6 +244,18 @@ impl Session {
         if let Some(model) = &s.model {
             s.thread["model"] = json!(model);
         }
+        // Codex's own app applies this one, and leaves it to others to do so.
+        // What the person set for Codex goes before it.
+        let chose = config["service_tier"].is_string()
+            || config["notice"]["fast_default_opt_out"] == true
+            || config["features"]["fast_mode"] == false;
+        let own = models.iter().find(|m| Some(&m.name) == s.model.as_ref());
+        if slower {
+            s.thread["serviceTier"] = json!(STANDARD);
+        } else if let Some(tier) = own.and_then(|m| m.tier.as_ref()).filter(|_| !chose) {
+            s.thread["serviceTier"] = json!(tier);
+            s.fast = tier != STANDARD;
+        }
         s.new_thread().await?;
         s.check(&known.switches).await?;
         Ok(s)
@@ -204,6 +267,7 @@ impl Session {
             return Err(Broken);
         }
         self.thread_id = made["thread"]["id"].as_str().ok_or(Broken)?.to_string();
+        self.runs = ["model", "serviceTier"].map(|k| made[k].as_str().map(String::from));
         self.asked = 0;
         self.busy = false;
         self.turn = None;
@@ -319,10 +383,12 @@ impl Session {
                     self.tokens = last["totalTokens"].as_u64().unwrap_or(self.tokens);
                 }
                 Some("account/rateLimits/updated") => {
-                    let windows = ["primary", "secondary"].map(|w| &params["rateLimits"][w]);
-                    let full = |w: &&Value| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0);
-                    let full = windows.into_iter().filter(full);
-                    self.resets = full.filter_map(|w| at(&w["resetsAt"])).max();
+                    self.plan.read(&params["rateLimits"]);
+                }
+                None if self.plan.asked.is_some() && message["id"].as_u64() == self.plan.asked => {
+                    // With a key instead of a plan there is nothing to say.
+                    self.plan.asked = None;
+                    self.plan.read(&message["result"]["rateLimits"]);
                 }
                 _ => {}
             }
@@ -344,11 +410,16 @@ impl Session {
         if let Ok(done) = timeout(FINISH_IN, over).await {
             return done.map(|()| true);
         }
-        if let Some(turn) = self.turn.clone() {
+        self.interrupt().await?;
+        Ok(false)
+    }
+
+    async fn interrupt(&mut self) -> Result<(), Broken> {
+        if let Some(turn) = self.turn.clone().filter(|_| self.busy) {
             let stop = json!({"threadId": self.thread_id, "turnId": turn});
             self.call("turn/interrupt", stop).await?;
         }
-        Ok(false)
+        Ok(())
     }
 
     /// The thread has what was said before, so only the newest message goes
@@ -394,11 +465,42 @@ impl Session {
         sink: &Sink,
         said: &mut bool,
     ) -> Result<Result<(), Trouble>, Broken> {
-        if !self.settle().await? || self.tokens > MAX_TOKENS {
+        // One message is where a run begins: what this thread was asked before
+        // was for words that were not all of them.
+        let other = self.asked > 0 && messages.len() == 1;
+        if other {
+            self.interrupt().await?;
+        }
+        if other || !self.settle().await? || self.tokens > MAX_TOKENS {
             timeout(OPEN_IN, self.new_thread())
                 .await
                 .map_err(|_| Broken)??;
         }
+        if self.asked == 0 && self.plan.asked.is_some() {
+            let known = async {
+                while self.plan.asked.is_some() {
+                    self.next().await?;
+                }
+                Ok(())
+            };
+            if let Ok(known) = timeout(LEFT_IN, known).await {
+                known?;
+            }
+        }
+        // What they bought is theirs to spend. Without any, Codex says itself
+        // that the plan is used up.
+        if self.plan.credits && self.plan.used_to(100.0) {
+            sink.short(Some(Short::Limit(self.plan.resets)));
+            return Ok(Err(Trouble::Tell(failed(Tool::Codex))));
+        }
+        let slow_down = self.fast && self.plan.used_to(NEARLY);
+        if slow_down {
+            self.fast = false;
+            self.thread["serviceTier"] = json!(STANDARD);
+            self.runs[1] = Some(STANDARD.to_string());
+        }
+        let [model, tier] = &self.runs;
+        sink.served([model.as_deref(), tier.as_deref(), None]);
         let question = self.question(messages);
         let mut input = vec![json!({"type": "text", "text": question.text})];
         input.extend(question.images.iter().map(|png| {
@@ -409,6 +511,9 @@ impl Session {
         let mut turn = json!({"threadId": self.thread_id, "input": input});
         if let Some(effort) = &self.effort {
             turn["effort"] = json!(effort);
+        }
+        if slow_down {
+            turn["serviceTier"] = json!(STANDARD);
         }
         self.wrote.clear();
         self.busy = true;
@@ -455,7 +560,7 @@ impl Session {
                 }
                 "turn/completed" if limit(&params["turn"]["error"]) => {
                     // `exec` would only hear the same.
-                    sink.short(Some(Short::Limit(self.resets)));
+                    sink.short(Some(Short::Limit(self.plan.resets)));
                     return Ok(Err(Trouble::Tell(failed(Tool::Codex))));
                 }
                 "turn/completed" => {
@@ -484,7 +589,7 @@ mod tests {
             r##"
 case "$1" in
 features) echo 'shell_tool stable true'; echo 'apps stable true'; exit;;
-debug) echo '{{"models":[{{"slug":"big","visibility":"list","tool_mode":"code","supported_reasoning_levels":[{{"effort":"low"}}]}},{{"slug":"gpt-6-luna","visibility":"list"}}]}}'; exit;;
+debug) echo '{{"models":[{{"slug":"big","visibility":"list","tool_mode":"code","supported_reasoning_levels":[{{"effort":"low"}}]}},{{"slug":"gpt-6-luna","visibility":"list","default_service_tier":"priority"}}]}}'; exit;;
 exec) cat > "$0.exec"; printf '%s\n' "$@" > "$0.exec-args"
   echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"wait 1"}}}}'
   echo '{{"type":"turn.completed"}}'; exit;;
@@ -493,7 +598,7 @@ printf '%s\n' "$@" > "$0.args"; echo $$ > "$0.pid"
 servers='{{"data":[{{"name":"mail box","tools":{{}},"runtimeStatus":"disabled"}}],"nextCursor":null}}'
 features='{{"data":[{{"name":"shell_tool","enabled":false}},{{"name":"apps","enabled":false}}]}}'
 theirs='"chatgpt_base_url":"https://chatgpt.com/backend-api/",'
-n=0; t=0
+n=0; t=0; left='{{}}'
 {settings}
 say() {{ printf '%s\n' "$1"; }}
 delta() {{ say '{{"method":"item/agentMessage/delta","params":{{"threadId":"t'$t'","itemId":"i","delta":"'"$1"'"}}}}'; }}
@@ -505,10 +610,11 @@ while read -r line; do
   ok() {{ say '{{"id":'$id',"result":'"$1"'}}'; }}
   case "$line" in
   *'"method":"initialize"'*) ok '{{}}';;
-  *'"method":"config/read"'*) ok '{{"config":{{"web_search":"disabled","notify":[],'"$theirs"'"mcp_servers":{{"mail box":{{"command":"x"}}}}}}}}';;
+  *'"method":"config/read"'*) ok '{{"config":{{"web_search":"disabled","notify":[],'"$own$theirs"'"mcp_servers":{{"mail box":{{"command":"x"}}}}}}}}';;
   *'"method":"mcpServerStatus/list"'*) ok "$servers";;
   *'"method":"experimentalFeature/list"'*) ok "$features";;
-  *'"method":"thread/start"'*) t=$((t+1)); ok '{{"thread":{{"id":"t'$t'"}},"sandbox":{{"type":"readOnly"}},"approvalPolicy":"never"}}';;
+  *'"method":"account/rateLimits/read"'*) ok '{{"rateLimits":'"$left"'}}';;
+  *'"method":"thread/start"'*) t=$((t+1)); ok '{{"thread":{{"id":"t'$t'"}},"sandbox":{{"type":"readOnly"}},"approvalPolicy":"never","model":"gpt-6-luna","serviceTier":"priority"}}';;
   *'"method":"turn/start"'*) n=$((n+1)); ok '{{"turn":{{"id":"u"}}}}'
 {turn}
   ;;
@@ -579,6 +685,7 @@ item completed '"type":"agentMessage","phase":"final_answer","text":"press"'; ov
 
         let sent = std::fs::read_to_string(path.with_extension("in")).unwrap();
         assert_eq!(sent.matches("\"thread/start\"").count(), 1);
+        assert_eq!(sent.matches(r#""serviceTier":"priority""#).count(), 1);
         for part in [
             r#""mcp_servers":{"mail box":{"enabled":false}}"#,
             r#""baseInstructions":"the rules""#,
@@ -597,6 +704,30 @@ item completed '"type":"agentMessage","phase":"final_answer","text":"press"'; ov
             assert!(args.contains(part), "{part}");
         }
         assert!(!path.with_extension("exec").exists());
+    }
+
+    #[tokio::test]
+    async fn the_speed_that_the_person_set_for_codex_stays() {
+        for own in [
+            r#""service_tier":"default","#,
+            r#""notice":{"fast_default_opt_out":true},"#,
+            r#""features":{"fast_mode":false},"#,
+        ] {
+            let (_dir, path) = codex(&format!("own='{own}'"), PRESS);
+            let mut cli = cli(&path, None);
+            assert_eq!(collect(cli.ask(first())).await.unwrap(), "press #1");
+            let sent = std::fs::read_to_string(path.with_extension("in")).unwrap();
+            assert!(!sent.contains("serviceTier"), "{own}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_says_which_model_gave_it() {
+        let (_dir, path) = codex("", PRESS);
+        let mut cli = cli(&path, None);
+        let mut reply = cli.ask(first());
+        while reply.next().await.is_some() {}
+        assert_eq!(reply.served().0.unwrap(), "gpt-6-luna, priority");
     }
 
     #[tokio::test]
@@ -640,6 +771,25 @@ item completed '"type":"agentMessage","phase":"final_answer","text":"press"'; ov
         assert_eq!(asked[1]["threadId"], "t2");
         let text = asked[1]["input"][0]["text"].as_str().unwrap();
         assert!(text.contains("the task") && text.contains("[You answered:]\npress #1"));
+    }
+
+    #[tokio::test]
+    async fn a_question_that_was_dropped_is_not_in_the_next_thread() {
+        // The first one is still being answered, or was already.
+        for turn in ["delta 'press #'$n; [ $n = 1 ] || over completed", PRESS] {
+            let (_dir, path) = codex("", turn);
+            let mut cli = cli(&path, None);
+            let mut reply = cli.ask(first());
+            assert!(reply.next().await.unwrap().is_ok());
+            drop(reply);
+            let asked = std::time::Instant::now();
+            let mut other = cli.ask(vec![message(Role::Person, "the whole task")]);
+            assert!(other.next().await.unwrap().is_ok());
+            assert!(asked.elapsed() < Duration::from_millis(1000));
+            let asked = questions(&path);
+            assert_eq!(asked[1]["threadId"], "t2");
+            assert_eq!(asked[1]["input"][0]["text"], "the whole task\n\n");
+        }
     }
 
     #[tokio::test]
@@ -728,6 +878,79 @@ item completed '"type":"agentMessage","phase":"final_answer","text":"press"'; ov
         let (_dir, path) = codex("", &failed(info));
         let said = collect(cli(&path, None).ask(first())).await;
         assert_eq!(said.unwrap(), "wait 1");
+    }
+
+    #[tokio::test]
+    async fn with_little_of_the_plan_left_it_goes_on_slower() {
+        let left = |hours: u8, week: u8| {
+            format!(
+                r#"left='{{"primary":{{"usedPercent":{hours}}},"secondary":{{"usedPercent":{week}}},"credits":{{"hasCredits":false,"unlimited":false}}}}'"#
+            )
+        };
+        for (settings, slower) in [
+            (left(89, 40), false),
+            (left(12, 93), true),
+            // Without bought credits it is Codex that says when it is over.
+            (left(100, 40), true),
+        ] {
+            let (_dir, path) = codex(&settings, PRESS);
+            let mut cli = cli(&path, None);
+            let mut reply = cli.ask(first());
+            while let Some(piece) = reply.next().await {
+                piece.unwrap();
+            }
+            let speed = if slower { "default" } else { "priority" };
+            assert_eq!(reply.served().0, Some(format!("gpt-6-luna, {speed}")));
+            collect(cli.ask(then("press #1"))).await.unwrap();
+            let asked = questions(&path);
+            let wanted = if slower {
+                json!("default")
+            } else {
+                Value::Null
+            };
+            assert_eq!(asked[0]["serviceTier"], wanted, "{settings}");
+            assert_eq!(asked[1]["serviceTier"], Value::Null, "said once");
+        }
+        // It got there on the way.
+        let turn = format!(
+            r#"say '{{"method":"account/rateLimits/updated","params":{{"rateLimits":{{"primary":{{"usedPercent":91}}}}}}}}'
+{PRESS}"#
+        );
+        let (_dir, path) = codex("", &turn);
+        let mut cli = cli(&path, None);
+        collect(cli.ask(first())).await.unwrap();
+        collect(cli.ask(then("press #1"))).await.unwrap();
+        let asked = questions(&path);
+        assert_eq!(asked[0]["serviceTier"], Value::Null);
+        assert_eq!(asked[1]["serviceTier"], "default");
+    }
+
+    #[tokio::test]
+    async fn credits_that_were_bought_are_not_spent() {
+        let left = |credits: &str| {
+            format!(
+                r#"left='{{"primary":{{"usedPercent":100,"resetsAt":1798266347}},"credits":{credits}}}'"#
+            )
+        };
+        let (_dir, path) = codex(&left(r#"{"hasCredits":true,"unlimited":false}"#), PRESS);
+        let mut reply = cli(&path, None).ask(first());
+        assert!(reply.next().await.unwrap().is_err());
+        let until = Some(Short::Limit(at(&json!(1798266347))));
+        assert_eq!(reply.short(), until);
+        assert!(questions(&path).is_empty() && !path.with_extension("exec").exists());
+        // A workspace that pays for all of it.
+        let (_dir, path) = codex(&left(r#"{"hasCredits":true,"unlimited":true}"#), PRESS);
+        collect(cli(&path, None).ask(first())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_slower_speed_can_be_chosen() {
+        let (_dir, path) = codex("", PRESS);
+        let mut cli = cli(&path, None).slower(true);
+        collect(cli.ask(first())).await.unwrap();
+        let sent = std::fs::read_to_string(path.with_extension("in")).unwrap();
+        assert_eq!(sent.matches(r#""serviceTier":"default""#).count(), 1);
+        assert!(!sent.contains(r#""serviceTier":"priority""#));
     }
 
     #[tokio::test]

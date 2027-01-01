@@ -23,11 +23,14 @@ use crate::look::{can_be_pressed, takes_text, Element, Look};
 use crate::parse::parse_keys;
 use crate::run::web_address;
 use crate::safety::{looks_like_secret, RiskKind, Target};
+use crate::script::{Script, ScriptStep};
 
 /// As many as a run may do.
 const MAX_STEPS: usize = 60;
 const MAX_TASKS: usize = 200;
-const MAX_FILE: u64 = 256 * 1024;
+/// A script of a hundred steps that each take a few actions.
+const MAX_FILE: u64 = 1024 * 1024;
+const MAX_SCRIPT: usize = 20_000;
 const MAX_NAME: usize = 80;
 const MAX_TASK: usize = 4_000;
 const MAX_TEXT: usize = 10_000;
@@ -268,6 +271,12 @@ impl SavedStep {
     }
 }
 
+/// Can these be done as they are?
+pub(crate) fn is_recipe(steps: &[SavedStep]) -> bool {
+    let whole = |s: &SavedStep| s.is_sound() && !matches!(s, SavedStep::Type { text: None, .. });
+    (1..=MAX_STEPS).contains(&steps.len()) && steps.iter().all(whole)
+}
+
 /// Without what comes after `?` or `#`.
 fn no_query(what: &str) -> String {
     what.split(['?', '#']).next().unwrap_or("").to_string()
@@ -306,8 +315,15 @@ pub enum Unsaveable {
     Text,
     /// An address with something private in it.
     Address,
-    /// Anything else: too long, the sound or the screen turned, a text that
-    /// went in only in part.
+    /// It turned the sound or the screen's brightness.
+    Dial,
+    /// It took more steps than a saved task may have.
+    Long,
+    /// It did nothing: what was asked for was there already.
+    Nothing,
+    /// It ended before it was done.
+    Unfinished,
+    /// Anything else: a text that went in only in part.
     Other,
 }
 
@@ -330,6 +346,24 @@ pub struct Draft {
     pub task: String,
     pub texts: Vec<DraftText>,
     steps: Vec<SavedStep>,
+    /// A test script, with how its steps were done. It has no `steps` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<Script>,
+}
+
+impl Draft {
+    pub(crate) fn of(script: Script) -> Draft {
+        Draft {
+            task: script.text().chars().take(MAX_SCRIPT).collect(),
+            texts: Vec::new(),
+            steps: Vec::new(),
+            script: Some(script),
+        }
+    }
+
+    pub fn script(&self) -> Option<&Script> {
+        self.script.as_ref()
+    }
 }
 
 /// Collects them while the run works.
@@ -494,9 +528,11 @@ impl Taken {
 
     /// What can be saved of a run for `task`.
     pub fn draft(&mut self, task: &str) -> Result<Draft, Unsaveable> {
-        let sound = (1..=MAX_STEPS).contains(&self.steps.len())
-            && self.steps.iter().all(SavedStep::is_sound);
-        if !sound {
+        if self.steps.is_empty() {
+            self.cannot(Unsaveable::Nothing);
+        } else if self.steps.len() > MAX_STEPS {
+            self.cannot(Unsaveable::Long);
+        } else if !self.steps.iter().all(SavedStep::is_sound) {
             self.cannot(Unsaveable::Other);
         }
         match self.problem {
@@ -505,8 +541,21 @@ impl Taken {
                 task: task.chars().take(MAX_TASK).collect(),
                 texts: std::mem::take(&mut self.texts),
                 steps: std::mem::take(&mut self.steps),
+                script: None,
             }),
         }
+    }
+
+    /// What was done for one step of a script, with its texts. None when it
+    /// cannot be done again without a model.
+    pub fn recipe(&mut self) -> Option<Vec<SavedStep>> {
+        let mut steps = std::mem::take(&mut self.steps);
+        for was in std::mem::take(&mut self.texts) {
+            if let Some(SavedStep::Type { text, .. }) = steps.get_mut(was.step) {
+                *text = was.text.filter(|_| !was.secret);
+            }
+        }
+        (self.problem.is_none() && is_recipe(&steps)).then_some(steps)
     }
 }
 
@@ -744,6 +793,7 @@ pub struct SavedTask {
     pub task: String,
     pub saved_at: String,
     steps: Vec<SavedStep>,
+    script: Option<Script>,
 }
 
 impl SavedTask {
@@ -776,7 +826,13 @@ impl SavedTask {
     }
 
     pub fn step_count(&self) -> usize {
-        self.steps.len()
+        let script = self.script.as_ref().map(|s| s.steps.len());
+        script.unwrap_or(self.steps.len())
+    }
+
+    /// The test script it is, if it is one.
+    pub fn script(&self) -> Option<&Script> {
+        self.script.as_ref()
     }
 
     /// The steps with the texts the person gave, in the order of `asks`. None
@@ -828,6 +884,8 @@ struct File {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     vars: BTreeMap<String, Option<String>>,
     steps: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<Script>,
 }
 
 const VERSION: u32 = 1;
@@ -887,6 +945,7 @@ fn to_file(task: &SavedTask) -> Option<Vec<u8>> {
         saved_at: task.saved_at.clone(),
         vars,
         steps,
+        script: task.script.clone(),
     };
     serde_json::to_vec_pretty(&file).ok()
 }
@@ -894,8 +953,12 @@ fn to_file(task: &SavedTask) -> Option<Vec<u8>> {
 fn from_file(id: &str, json: &[u8]) -> Option<SavedTask> {
     let file: File = serde_json::from_slice(json).ok()?;
     let known = file.clipy_task == VERSION;
-    let sizes = (1..=MAX_STEPS).contains(&file.steps.len())
-        && file.task.chars().count() <= MAX_TASK
+    let (steps, words) = match &file.script {
+        Some(script) => (file.steps.is_empty() && script.is_sound(), MAX_SCRIPT),
+        None => ((1..=MAX_STEPS).contains(&file.steps.len()), MAX_TASK),
+    };
+    let sizes = steps
+        && file.task.chars().count() <= words
         && file.saved_at.len() <= 40
         && file.vars.values().all(Option::is_none);
     if !known || !sizes || words_of(&file.title).is_empty() || good_name(&file.title)? != file.title
@@ -925,6 +988,7 @@ fn from_file(id: &str, json: &[u8]) -> Option<SavedTask> {
         task: file.task,
         saved_at: file.saved_at,
         steps,
+        script: file.script,
     })
 }
 
@@ -1065,9 +1129,27 @@ impl SavedTasks {
             task: draft.task.clone(),
             saved_at: stamp(),
             steps,
+            script: draft.script.clone(),
         };
         self.write(&task)?;
         Ok(task)
+    }
+
+    /// A saved script ran again. How its steps were done now is kept where
+    /// that is news, so that the next run needs a model less.
+    pub fn learn(&self, id: &str, draft: &Draft) -> Result<(), SaveError> {
+        let mut task = self.get(id).ok_or(SaveError::Gone)?;
+        let (Some(old), Some(new)) = (&mut task.script, &draft.script) else {
+            return Ok(());
+        };
+        let same = |(a, b): (&ScriptStep, &ScriptStep)| a.step == b.step && a.expect == b.expect;
+        let is_it =
+            old.steps.len() == new.steps.len() && old.steps.iter().zip(&new.steps).all(same);
+        if !is_it || old == new {
+            return Ok(());
+        }
+        *old = new.clone();
+        self.write(&task)
     }
 
     pub fn rename(&self, id: &str, name: &str) -> Result<(), SaveError> {
@@ -1133,6 +1215,7 @@ mod tests {
             task: "Do it".into(),
             texts: Vec::new(),
             steps,
+            script: None,
         }
     }
 

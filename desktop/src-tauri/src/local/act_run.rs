@@ -109,7 +109,7 @@ fn add<R: Runtime>(app: &AppHandle<R>, dir: &Path, id: &str, run: &Run) -> Resul
     // One recording is processed at a time. A person can be recording or
     // waiting for one: this can wait for them.
     let deadline = std::time::Instant::now() + BUSY_WAIT;
-    while app.state::<LocalState>().busy.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+    while app.state::<LocalState>().busy() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
     }
     if let Err(error) = start(app, dir.to_path_buf(), false) {

@@ -4,28 +4,138 @@
 //! macOS and Linux, WebView2 on Windows). When that process crashes or is
 //! stopped for memory, Clipy itself keeps running with a blank or frozen
 //! window: no panic, no native crash report, and no page left to say
-//! anything. The system tells the app, and this passes it on.
+//! anything. The system tells the app, and this reports it and loads the page
+//! again.
+//!
+//! The popover is the one it happens to: it is made once at launch, sits
+//! hidden for days, and is only shown and hidden after that, so nothing else
+//! would ever replace its page. WebKit reloads such a page by itself only when
+//! the app does not answer the notification, and wry always answers it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{
     plugin::{Builder, TauriPlugin},
-    Runtime,
+    AppHandle, Manager, Runtime,
 };
+
+/// A page that ends this often within `RELOAD_WINDOW` is left alone until the
+/// person opens its window: whatever ends it would end it again.
+const MAX_RELOADS: usize = 3;
+const RELOAD_WINDOW: Duration = Duration::from_secs(60);
+
+/// Told that the page ended; the word says how.
+type OnEnded = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+static PAGES: Mutex<Option<HashMap<String, Page>>> = Mutex::new(None);
+
+/// One window's page, by the window's label.
+struct Page {
+    loaded_at: Instant,
+    reloads: Vec<Instant>,
+    /// Ended, and not loaded again.
+    dead: bool,
+}
+
+impl Page {
+    fn new(now: Instant) -> Self {
+        Self {
+            loaded_at: now,
+            reloads: Vec::new(),
+            dead: false,
+        }
+    }
+
+    /// Whether to load the page again now that it ended.
+    fn ended(&mut self, now: Instant) -> bool {
+        self.reloads
+            .retain(|at| now.duration_since(*at) < RELOAD_WINDOW);
+        self.dead = self.reloads.len() >= MAX_RELOADS;
+        if !self.dead {
+            self.reloads.push(now);
+            self.loaded_at = now;
+        }
+        !self.dead
+    }
+
+    /// Whether to load the page again now that its window is opened.
+    fn opened(&mut self, now: Instant) -> bool {
+        let reload = std::mem::take(&mut self.dead);
+        if reload {
+            self.loaded_at = now;
+        }
+        reload
+    }
+}
+
+fn with_page<T>(label: &str, act: impl FnOnce(&mut Page) -> T) -> T {
+    let mut pages = PAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    act(pages
+        .get_or_insert_with(HashMap::new)
+        .entry(label.to_owned())
+        .or_insert_with(|| Page::new(Instant::now())))
+}
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("webview-ended")
         .on_webview_ready(|webview| {
             let label = webview.label().to_owned();
-            if let Err(err) = webview.with_webview(move |platform| imp::watch(platform, label)) {
+            // A label is used again when its window is closed and reopened.
+            with_page(&label, |page| *page = Page::new(Instant::now()));
+            let app = webview.app_handle().clone();
+            let on_ended: OnEnded = Arc::new(move |how| ended(&app, &label, how));
+            if let Err(err) = webview.with_webview(move |platform| imp::watch(platform, on_ended)) {
                 tracing::warn!("webview crash watch failed: {err}");
             }
         })
         .build()
 }
 
+/// The window is about to be shown: if its page was given up on, try again.
+pub(crate) fn window_opened<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if with_page(label, |page| page.opened(Instant::now())) {
+        reload(app, label);
+    }
+}
+
 /// `how` is a fixed word from the system, never page content.
-fn report(window: &str, how: &'static str) {
-    let window = window_kind(window).to_owned();
-    tracing::warn!(window = %window, how, "webview process ended");
+fn ended<R: Runtime>(app: &AppHandle<R>, label: &str, how: &'static str) {
+    // A page that stopped answering may still come back, and without the
+    // browser process there is no view left to load anything in.
+    let gone = !matches!(how, "unresponsive" | "browser");
+    let (minutes, again) = with_page(label, |page| {
+        let now = Instant::now();
+        let minutes = now.duration_since(page.loaded_at).as_secs() / 60;
+        (minutes, gone && page.ended(now))
+    });
+    let window = window_kind(label).to_owned();
+    tracing::warn!(window = %window, how, minutes, reloading = again, "webview process ended");
+    let (app, label) = (app.clone(), label.to_owned());
+    // Called on the main thread from inside the web view's own callback. The
+    // reload is queued behind it instead of running within it, and the main
+    // thread must not wait for the network: a crash is delivered where it is
+    // captured (`crash_outbox`).
+    let _ = std::thread::Builder::new()
+        .name("clipy-webview-ended".into())
+        .spawn(move || {
+            if again {
+                reload(&app, &label);
+            }
+        });
+}
+
+fn reload<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    // Closed in the meantime: nothing to load.
+    let Some(window) = app.get_webview_window(label) else {
+        return;
+    };
+    if let Err(err) = window.reload() {
+        tracing::warn!("webview reload failed: {err}");
+    }
 }
 
 /// Which window it is, without what it shows: `viewer-<recording id>` and
@@ -51,7 +161,7 @@ mod imp {
     use gtk::prelude::ObjectExt;
 
     /// `with_webview` runs this on the GTK main thread.
-    pub(super) fn watch(platform: tauri::webview::PlatformWebview, label: String) {
+    pub(super) fn watch(platform: tauri::webview::PlatformWebview, on_ended: super::OnEnded) {
         platform
             .inner()
             .connect_local("web-process-terminated", false, move |values| {
@@ -66,7 +176,7 @@ mod imp {
                     Some("terminated-by-api") => return None,
                     _ => "ended",
                 };
-                super::report(&label, how);
+                on_ended(how);
                 None
             });
     }
@@ -77,7 +187,7 @@ mod imp {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::ProcessFailedEventHandler;
 
-    pub(super) fn watch(platform: tauri::webview::PlatformWebview, label: String) {
+    pub(super) fn watch(platform: tauri::webview::PlatformWebview, on_ended: super::OnEnded) {
         // SAFETY: COM calls on the live controller Tauri owns; `with_webview`
         // runs this on the thread that created it.
         let watched = unsafe {
@@ -101,7 +211,7 @@ mod imp {
                                 return Ok(());
                             }
                         };
-                        super::report(&label, how);
+                        on_ended(how);
                         Ok(())
                     })),
                     &mut token,
@@ -121,20 +231,20 @@ mod imp {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// Which window a WKWebView is, by address.
-    static LABELS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+    /// Who to tell about a WKWebView, by its address.
+    static WATCHED: Mutex<Option<HashMap<usize, super::OnEnded>>> = Mutex::new(None);
 
     /// wry's navigation delegate already answers
     /// `webViewWebContentProcessDidTerminate:` and does nothing there unless a
     /// handler was given when the view was made, which Tauri 2.10 has no way
     /// to do. So that one method is replaced on wry's class.
-    pub(super) fn watch(platform: tauri::webview::PlatformWebview, label: String) {
+    pub(super) fn watch(platform: tauri::webview::PlatformWebview, on_ended: super::OnEnded) {
         let view = platform.inner().cast::<AnyObject>();
-        LABELS
+        WATCHED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_or_insert_with(HashMap::new)
-            .insert(view as usize, label);
+            .insert(view as usize, on_ended);
         // SAFETY: `with_webview` runs this on the main thread with a live
         // WKWebView. The new method has the signature of the one it replaces
         // (void, one object), and is only put where that one exists.
@@ -161,18 +271,47 @@ mod imp {
     }
 
     extern "C-unwind" fn ended(_: *mut AnyObject, _: Sel, view: *mut AnyObject) {
-        let label = LABELS
+        let on_ended = WATCHED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .and_then(|labels| labels.get(&(view as usize)).cloned());
-        super::report(label.as_deref().unwrap_or("other"), "ended");
+            .and_then(|watched| watched.get(&(view as usize)).cloned());
+        if let Some(on_ended) = on_ended {
+            on_ended("ended");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::window_kind;
+    use super::{window_kind, Page, MAX_RELOADS, RELOAD_WINDOW};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_page_that_ends_is_loaded_again() {
+        let start = Instant::now();
+        let mut page = Page::new(start);
+        // Days apart: every one is answered with a reload.
+        for day in 1..10 {
+            assert!(page.ended(start + Duration::from_secs(day * 86_400)));
+        }
+        assert!(!page.opened(start + Duration::from_secs(900_000)));
+    }
+
+    #[test]
+    fn a_page_that_keeps_ending_waits_for_its_window_to_be_opened() {
+        let now = Instant::now();
+        let mut page = Page::new(now);
+        for _ in 0..MAX_RELOADS {
+            assert!(page.ended(now));
+        }
+        assert!(!page.ended(now), "no endless reloading");
+        assert!(page.opened(now), "opening the window tries again");
+        assert!(!page.opened(now), "once for each time it ended");
+        assert!(!page.ended(now));
+        assert!(page.ended(now + RELOAD_WINDOW));
+        assert!(!page.opened(now + RELOAD_WINDOW));
+    }
 
     #[test]
     fn a_recordings_id_is_not_part_of_the_windows_name() {

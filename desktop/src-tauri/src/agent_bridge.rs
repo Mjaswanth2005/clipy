@@ -20,8 +20,8 @@
 //!
 //! (`Clipy` in place of `Clipy Local` for the official app.) A request is one
 //! line, `{"token": "<token>", "cmd": "status" | "sources" | "start" | "mark"
-//! | "stop" | "abort", ...}`, and the answer is one line, `{"ok": true,
-//! "data": ...}` or `{"ok": false, "error": {"code", "message"}}`.
+//! | "stop" | "abort" | "edit_read" | "edit" | "edit_live", ...}`, and the
+//! answer is one line, `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message"}}`.
 //!
 //! Security model (layered):
 //! - the endpoint and discovery file are 0600 on Unix; on Windows their
@@ -83,9 +83,10 @@ use crate::types::{AudioOptionsDto, CaptureSourceDto, RecordingMode, RecordingPh
 /// must not fail open on. Gate the flag's guarantee on `protocolVersion >= 2`.
 ///
 /// 3 (was 2): a `start` for a window echoes `windowCapture` (`window` or
-/// `area`). Agent starts record a window by itself on macOS, but an older app
-/// records the window's fixed screen area, covering windows included, so the
-/// CLI must not tell an agent the window is isolated unless the app says so.
+/// `area`). Agent starts record a window by itself on macOS and Linux (X11),
+/// but an older app records the window's fixed screen area, covering windows
+/// included, so the CLI must not tell an agent the window is isolated unless
+/// the app says so.
 ///
 /// 4 (was 3): `start` accepts `"local": true`, and the official app then
 /// records a Local take (kept on this computer, `stop` returns the AREC path)
@@ -419,6 +420,18 @@ struct BridgeRequest {
     /// With `local`: nothing from the take is sent to Clipy.
     #[serde(default, rename = "onDevice")]
     on_device: bool,
+    /// The `edit` commands: the recording's `recording.arec` or its folder.
+    #[serde(default)]
+    path: Option<String>,
+    /// `edit`: what to cut (`local::edit::ask::Ask`).
+    #[serde(default)]
+    edit: Option<serde_json::Value>,
+    /// `edit`: only say what would be cut.
+    #[serde(default, rename = "dryRun")]
+    dry_run: bool,
+    /// `edit_live`: the flags behind the recording (`local::edit::flags`).
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 /// Wire shape:
@@ -529,6 +542,8 @@ fn discovery_dir_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.to_path_buf())
 }
 
+pub(crate) const DISCOVERY_FILE: &str = "agent-bridge.json";
+
 fn random_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -604,7 +619,7 @@ async fn run(app: AppHandle) -> Result<()> {
     // `clipy … --local` reads.
     let discovery_dir = discovery_dir_path(&data_dir);
     std::fs::create_dir_all(&discovery_dir).context("create bridge discovery dir")?;
-    let discovery_path = discovery_dir.join("agent-bridge.json");
+    let discovery_path = discovery_dir.join(DISCOVERY_FILE);
     let discovery = serde_json::to_string_pretty(&BridgeDiscovery {
         socket_path: address.as_str(),
         token: &token,
@@ -617,6 +632,9 @@ async fn run(app: AppHandle) -> Result<()> {
         platform: std::env::consts::OS,
     })?;
     write_discovery_file(&discovery_path, &discovery)?;
+    // Beta and stable share that file, and the last one to start has it. This
+    // app as a command (`<this app> edit`) wants the app it belongs to.
+    write_discovery_file(&data_dir.join(DISCOVERY_FILE), &discovery)?;
     tracing::info!(
         "agent bridge listening on {address} (discovery: {})",
         discovery_path.display()
@@ -725,6 +743,9 @@ async fn dispatch(app: &AppHandle, req: BridgeRequest) -> String {
     match req.cmd.as_str() {
         "status" => return cmd_status(app),
         "sources" => return cmd_sources().await,
+        // An edit has its own lock and can take minutes.
+        "edit_read" | "edit" => return cmd_edit(app, req).await,
+        "edit_live" => return cmd_edit_live(app, req).await,
         _ => {}
     }
     let _guard = COMMAND_LOCK.lock().await;
@@ -734,6 +755,43 @@ async fn dispatch(app: &AppHandle, req: BridgeRequest) -> String {
         "stop" => cmd_stop(app).await,
         "abort" => cmd_abort(app).await,
         other => err_json("unknown_cmd", &format!("unknown cmd: {other}")),
+    }
+}
+
+/// Reads a finished Local take, or saves a cut copy of it, for an agent
+/// (`clipy edit`). It stays on this computer, the original does not change,
+/// and an agent can already read these files, so it needs no dialog. Somebody
+/// who said no to agents gets no edits either.
+async fn cmd_edit(app: &AppHandle, req: BridgeRequest) -> String {
+    if consent_file(app).ok().and_then(|path| saved_consent(&path)) == Some(false) {
+        return err_json("consent_denied", CONSENT_DENIED);
+    }
+    let Some(path) = req.path else {
+        return err_json("bad_request", "edit needs the path of a recording");
+    };
+    let result = if req.cmd == "edit_read" {
+        crate::local::edit::read_for_agent(app.clone(), path).await
+    } else {
+        let wish = req.edit.unwrap_or_else(|| serde_json::json!({}));
+        crate::local::edit::edit_for_agent(app.clone(), path, wish, req.title, req.dry_run).await
+    };
+    match result {
+        Ok(value) => ok_json(value),
+        Err(message) if message == crate::local::edit::NOT_OURS => err_json("not_found", &message),
+        Err(message) => err_json("edit_failed", &message),
+    }
+}
+
+/// `<this app> edit <recording>`: an agent takes part in the edit that is open
+/// on screen. The person gave it that recording there, which is their yes, so
+/// what they said to agents that record does not count here.
+async fn cmd_edit_live(app: &AppHandle, req: BridgeRequest) -> String {
+    let Some(path) = req.path else {
+        return err_json("bad_request", "edit needs the path of a recording");
+    };
+    match crate::local::edit::live::for_agent(app.clone(), path, req.args).await {
+        Ok(text) => ok_json(serde_json::json!({ "text": text })),
+        Err(message) => err_json("edit_failed", &message),
     }
 }
 
@@ -1298,17 +1356,25 @@ struct ConsentFile {
     status: String, // "granted" | "denied"
 }
 
-async fn ensure_consent(app: &AppHandle) -> Result<bool> {
-    let path = app
+fn consent_file(app: &AppHandle) -> Result<PathBuf> {
+    Ok(app
         .path()
         .app_data_dir()
         .context("resolve app data dir")?
-        .join("agent-consent.json");
+        .join("agent-consent.json"))
+}
 
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(consent) = serde_json::from_str::<ConsentFile>(&raw) {
-            return Ok(consent.status == "granted");
-        }
+/// What the person answered. `None`: they were not asked yet.
+fn saved_consent(path: &Path) -> Option<bool> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let consent = serde_json::from_str::<ConsentFile>(&raw).ok()?;
+    Some(consent.status == "granted")
+}
+
+async fn ensure_consent(app: &AppHandle) -> Result<bool> {
+    let path = consent_file(app)?;
+    if let Some(granted) = saved_consent(&path) {
+        return Ok(granted);
     }
 
     // Blocking dialog must not sit on the async runtime.
@@ -1380,7 +1446,7 @@ mod tests {
     #[test]
     fn a_window_start_says_how_the_window_is_recorded() {
         let window = CaptureSourceDto::Window { id: 7 };
-        let expected = if cfg!(target_os = "macos") {
+        let expected = if cfg!(any(target_os = "macos", target_os = "linux")) {
             "window"
         } else {
             "area"
@@ -1638,6 +1704,7 @@ mod tests {
             arec_copied: false,
             title: None,
             transcript_retry: false,
+            transcriber: None,
         }
     }
 

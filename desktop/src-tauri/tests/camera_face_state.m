@@ -52,10 +52,26 @@ int main(void) {
         unsigned char output[sizeof(input)] = {0};
         for (size_t i = 3; i < sizeof(input); i += 4) input[i] = 255;
         float luma = -1;
-        int status = clipy_camera_effect(owned, input, 128, 96, 128 * 4,
-            output, 128 * 4, 0, 0, 0, 0, true, NULL, 0, 0, 1, 1, &luma);
+        int status = clipy_camera_effect(owned, input, input, 128, 96, 128 * 4,
+            output, 128 * 4, 0, NULL, true, 1, 1, &luma);
         assert(status == 0);
         assert(luma >= 0 && luma <= 1);
+
+        const unsigned char own[3] = {18, 52, 86};
+        status = clipy_camera_effect(owned, input, input, 128, 96, 128 * 4,
+            output, 128 * 4, 7, own, true, 0, 1, NULL);
+        assert(status == 0);
+        assert(memcmp(output, own, 3) == 0 && output[3] == 255);
+
+        void *person = clipy_camera_person_state_create();
+        size_t maskWidth = 0, maskHeight = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            const unsigned char *mask = clipy_camera_person_mask(person, input, 128, 96, 128 * 4,
+                pass == 2, &maskWidth, &maskHeight);
+            assert(mask && maskWidth > 0 && maskHeight > 0);
+            for (size_t i = 0; i < maskWidth * maskHeight; i++) assert(mask[i] < 128);
+        }
+        clipy_camera_person_state_destroy(person);
 
         __weak ClipyFaceState *released = other;
         other = nil;
@@ -63,7 +79,7 @@ int main(void) {
         assert(released == nil);
         state = nil;
         clipy_camera_face_state_destroy(owned);
-        puts("PASS: thread handoff, processor isolation, resize reset, bounds clamp, rendering, native release");
+        puts("PASS: thread handoff, processor isolation, resize reset, bounds clamp, rendering, own frame colour, empty person mask, native release");
     }
     return 0;
 }

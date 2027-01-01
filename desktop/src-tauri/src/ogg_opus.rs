@@ -1,5 +1,5 @@
-//! 16 kHz mono speech as an Ogg Opus file (RFC 7845), for dictation sent to
-//! Clipy: about an eighth of the size of 16-bit PCM.
+//! 16 kHz mono speech as an Ogg Opus file (RFC 7845), for dictation and
+//! recordings sent to Clipy: about an eighth of the size of 16-bit PCM.
 
 use anyhow::{anyhow, Result};
 use ffmpeg::{codec, encoder, format, frame, ChannelLayout, Dictionary, Packet, Rational};
@@ -17,6 +17,17 @@ const LAST_PAGE: u8 = 4;
 /// Every file is complete in itself, so files of one dictation can be decoded
 /// in any order. An error when this FFmpeg has no Opus encoder.
 pub(crate) fn encode(samples: &[i16]) -> Result<Vec<u8>> {
+    encode_with_effort(samples, "5")
+}
+
+/// For a whole recording, someone waiting: the least effort, as the server
+/// uses for uploaded ones. 40% less time than [`encode`], a tenth larger.
+#[allow(dead_code)]
+pub(crate) fn encode_recording(samples: &[i16]) -> Result<Vec<u8>> {
+    encode_with_effort(samples, "0")
+}
+
+fn encode_with_effort(samples: &[i16], effort: &str) -> Result<Vec<u8>> {
     let codec = encoder::find_by_name("libopus").ok_or_else(|| anyhow!("this FFmpeg has no Opus encoder"))?;
     let mut context = codec::context::Context::new_with_codec(codec).encoder().audio()?;
     context.set_rate(RATE);
@@ -26,7 +37,7 @@ pub(crate) fn encode(samples: &[i16]) -> Result<Vec<u8>> {
     context.set_time_base(Rational::new(1, RATE));
     let mut options = Dictionary::new();
     options.set("application", "voip");
-    options.set("compression_level", "5");
+    options.set("compression_level", effort);
     let mut encoder = context.open_with(options)?;
     // SAFETY: an open encoder's context, only read.
     let delay = unsafe { (*encoder.as_ptr()).initial_padding }.max(0) as usize;
@@ -152,15 +163,16 @@ pub(crate) mod tests {
         // and more than one.
         for length in [8_000, 1, 12_345, 15_600, 15_896, 80_000] {
             let sound = tone(length);
-            let file = encode(&sound).unwrap();
-            let back = decode(&file);
-            assert_eq!(back.len(), length);
-            if length >= 8_000 {
-                assert!(file.len() < length * 2 / 5, "{} bytes for {length} samples", file.len());
-                let middle = 2_000..length - 500;
-                let error: f64 = middle.clone().map(|i| f64::from(sound[i] - back[i]).powi(2)).sum();
-                let power: f64 = middle.map(|i| f64::from(sound[i]).powi(2)).sum();
-                assert!(error < power * 0.1, "not the same sound: {}", error / power);
+            for file in [encode(&sound).unwrap(), encode_recording(&sound).unwrap()] {
+                let back = decode(&file);
+                assert_eq!(back.len(), length);
+                if length >= 8_000 {
+                    assert!(file.len() < length * 2 / 5, "{} bytes for {length} samples", file.len());
+                    let middle = 2_000..length - 500;
+                    let error: f64 = middle.clone().map(|i| f64::from(sound[i] - back[i]).powi(2)).sum();
+                    let power: f64 = middle.map(|i| f64::from(sound[i]).powi(2)).sum();
+                    assert!(error < power * 0.1, "not the same sound: {}", error / power);
+                }
             }
         }
     }

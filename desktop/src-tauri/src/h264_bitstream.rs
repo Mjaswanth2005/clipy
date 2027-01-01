@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 const NAL_SLICE: u8 = 1;
-const NAL_IDR_SLICE: u8 = 5;
+pub(crate) const NAL_IDR_SLICE: u8 = 5;
 const NAL_SPS: u8 = 7;
 const NAL_PPS: u8 = 8;
 
@@ -115,7 +115,7 @@ pub(crate) fn header_problem(header: &[u8]) -> Option<HeaderProblem> {
 }
 
 /// The SPS and PPS NAL units of an `avcC` record, bounds checked.
-fn avcc_nal_units(record: &[u8]) -> Option<Vec<&[u8]>> {
+pub(crate) fn avcc_nal_units(record: &[u8]) -> Option<Vec<&[u8]>> {
     let mut units = Vec::new();
     let mut at = 5usize;
     let sps_count = usize::from(*record.get(at)? & 0x1f);
@@ -175,7 +175,7 @@ fn annexb_nal_units(data: &[u8]) -> Option<Vec<&[u8]>> {
     Some(units)
 }
 
-fn length_nal_units(data: &[u8], size: usize) -> Option<Vec<&[u8]>> {
+pub(crate) fn length_nal_units(data: &[u8], size: usize) -> Option<Vec<&[u8]>> {
     let mut units = Vec::new();
     let mut at = 0usize;
     while at < data.len() {

@@ -200,6 +200,18 @@ pub async fn reset_to_fresh_install(app: AppHandle) -> Result<(), String> {
         failed.push("freshReset.parts.tips");
     }
 
+    let logins = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Both, whatever becomes of the first.
+            crate::act::deepseek::forget(&app) & crate::act::logins::forget(&app)
+        })
+        .await
+    };
+    if !matches!(logins, Ok(true)) {
+        tracing::warn!("fresh reset: the logins for test scripts or a key were not removed");
+        failed.push("freshReset.parts.savedFiles");
+    }
     if !crate::act::saved::forget(&app) {
         tracing::warn!("fresh reset: saved tasks not removed");
         failed.push("freshReset.parts.savedFiles");

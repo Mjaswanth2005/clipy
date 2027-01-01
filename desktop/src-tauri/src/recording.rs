@@ -40,6 +40,8 @@ enum DiskUpload {
     LocalTake {
         take_id: String,
         name: Option<crate::upload::RecordingName>,
+        /// Only its owner sees it, whatever new recordings are set to.
+        private: bool,
         /// Set by the take's Cancel, possibly before this upload owns the
         /// controller; read once it does.
         cancel_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -258,6 +260,8 @@ use crate::capture::audio::{AudioPcmF32, MicStreamGeneration, MicSupervisor};
 use crate::capture::level::{level_has_input, samples_level};
 #[cfg(target_os = "macos")]
 use crate::capture::macos::{ScreenCaptureHandles, ScreenCapturer, VideoSample};
+#[cfg(target_os = "macos")]
+use crate::capture::pump_input::{fills_frame_gap, next_pump_input, PumpInput, SoundGaps};
 #[cfg(target_os = "macos")]
 use crate::capture::mic_timeline::MicTimeline;
 #[cfg(target_os = "macos")]
@@ -1366,8 +1370,11 @@ impl RecordingController {
         // The pump has drained the mixer, so the live transcript has every
         // word it will get: let the processing worker finish it now, while
         // the MP4 is probed and the first AREC written.
+        crate::local::take_ahead::end_audio();
         #[cfg(target_os = "macos")]
         crate::local::live_stt::end_audio();
+        #[cfg(target_os = "macos")]
+        crate::local::model_ahead::end_audio();
 
         // Zero bytes is the silent empty recording: capture opened without error, the UI showed a normal take,
         // and nothing came out. It produced no error and no event anywhere.
@@ -1827,6 +1834,7 @@ impl RecordingController {
         file_path: PathBuf,
         take_id: String,
         name: Option<crate::upload::RecordingName>,
+        private: bool,
         cancel_requested: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<ShareLinkDto> {
         self.upload_from_disk(
@@ -1836,6 +1844,7 @@ impl RecordingController {
             DiskUpload::LocalTake {
                 take_id,
                 name,
+                private,
                 cancel_requested,
             },
         )
@@ -1893,6 +1902,17 @@ impl RecordingController {
         };
         let upload_id = new_recording_id();
         let upload_id_for_report = upload_id.clone();
+        if matches!(kind, DiskUpload::LocalTake { private: true, .. }) {
+            // Read back when the upload is completed, so the link never is
+            // open to others.
+            crate::recording_intent::remember(
+                &upload_id,
+                crate::recording_intent::RecordingIntentDto {
+                    share_scope: crate::types::ShareScopeDto::Private,
+                    ..Default::default()
+                },
+            );
+        }
         self.set_phase(app, RecordingPhase::Uploading, Some(upload_id.clone()));
         self.state.lock().bytes_written = Some(bytes);
 
@@ -5088,6 +5108,7 @@ async fn start_capture<R: Runtime>(
         if mic_rx.is_some() {
             audio_sources.push("mic");
         }
+        let (expects_system_audio, expects_mic) = (system_audio_rx.is_some(), mic_rx.is_some());
         let has_audio_sources = !audio_sources.is_empty();
         if !has_audio_sources {
             // Nothing can ever reach the audio track, so keep it filled with
@@ -5131,17 +5152,17 @@ async fn start_capture<R: Runtime>(
             }
         }
 
+        let mut system_audio_gaps = SoundGaps::default();
+        let mut mic_gaps = SoundGaps::default();
+
         // Convert SCK SampleBuf → ffmpeg::frame::Video and queue.
         // Closures aren't quite right because they'd need to borrow
         // `encoder` mutably from the surrounding scope; inlined here.
         loop {
             tokio::select! {
-                // Keep this select fair. Mic chunks are timestamped in the
-                // cpal callback and can queue faster than the pump drains
-                // them. A biased select lets video/system-audio starve the
-                // mic branch for seconds, then those old mic frames arrive
-                // after the mixer has advanced `buffer_start_pts` and get
-                // dropped as "behind buffer_start".
+                // Stop first, then sound, then picture: see
+                // `capture::pump_input` for what equal turns cost.
+                biased;
                 _ = &mut shutdown_rx => {
                     // A stop-from-paused committed its pause window just
                     // before shutdown — consume it so drained frames and the
@@ -5203,6 +5224,7 @@ async fn start_capture<R: Runtime>(
                                 &s, &mach_timebase, start_mach, &mut last_system_audio_pts,
                             ) {
                                 Ok(Some(frame)) => {
+                                    note_sound(&mut system_audio_gaps, &frame);
                                     if let Err(e) = queue_mixed_audio(
                                         &mut encoder,
                                         &mut audio_mixer,
@@ -5251,6 +5273,7 @@ async fn start_capture<R: Runtime>(
                                 &mut mic_resampler,
                             ) {
                                 Ok(Some(frame)) => {
+                                    note_sound(&mut mic_gaps, &frame);
                                     if let Err(e) = queue_mixed_audio(
                                         &mut encoder,
                                         &mut audio_mixer,
@@ -5282,8 +5305,110 @@ async fn start_capture<R: Runtime>(
                     }
                     break;
                 }
-                maybe_v = video_rx.recv() => {
-                    match maybe_v {
+                input = next_pump_input(&mut video_rx, &mut system_audio_rx, &mut mic_rx) => match input {
+                    PumpInput::Mic(maybe_mic) => match maybe_mic {
+                        Some(mut chunk) => {
+                            if pump_pause.is_paused() {
+                                audio_mixer.note_mic_cut();
+                                continue;
+                            }
+                            if !audio_mixer.begin_mic_generation(chunk.generation) {
+                                continue;
+                            }
+                            if apply_pending_pause_shift(&pump_pause, &mut start_mach, &mach_timebase) {
+                                // Covers a pause during which the pump pulled no mic
+                                // chunk, so `note_mic_cut` never ran on a dropped one.
+                                audio_mixer.note_mic_cut();
+                            }
+                            let mic_muted = apply_live_mic_mute(&pump_pause, &mut chunk.samples);
+                            audio_mixer.set_mic_muted(mic_muted);
+                            pump_pause.observe_mic_samples(&chunk.samples);
+                            match mic_audio_frame(
+                                &chunk,
+                                &mach_timebase,
+                                start_mach,
+                                &mut mic_timeline,
+                                &mut mic_channel_selector,
+                                &mut mic_resampler,
+                            ) {
+                                Ok(Some(frame)) => {
+                                    note_sound(&mut mic_gaps, &frame);
+                                    if let Err(e) = queue_mixed_audio(
+                                        &mut encoder,
+                                        &mut audio_mixer,
+                                        frame,
+                                        &mut mic_audio_signal,
+                                        &mut mixed_audio_signal,
+                                        &mut mixed_audio_frames,
+                                        "mic",
+                                    ) {
+                                        report_pump_error(
+                                            &mut pump_error_reports,
+                                            "queue_mic_audio",
+                                            &e,
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    report_pump_error(
+                                        &mut pump_error_reports,
+                                        "mic_audio_frame",
+                                        &e,
+                                    );
+                                }
+                            }
+                            mic_chunks += 1;
+                            pump_counters.note_mic_chunk();
+                        }
+                        None => { mic_rx = None; }
+                    },
+                    PumpInput::SystemAudio(maybe_sa) => match maybe_sa {
+                        Some(s) => {
+                            if pump_pause.is_paused() {
+                                continue;
+                            }
+                            if apply_pending_pause_shift(&pump_pause, &mut start_mach, &mach_timebase) {
+                                // Covers a pause during which the pump pulled no mic
+                                // chunk, so `note_mic_cut` never ran on a dropped one.
+                                audio_mixer.note_mic_cut();
+                            }
+                            match system_audio_frame(
+                                &s, &mach_timebase, start_mach, &mut last_system_audio_pts,
+                            ) {
+                                Ok(Some(frame)) => {
+                                    note_sound(&mut system_audio_gaps, &frame);
+                                    if let Err(e) = queue_mixed_audio(
+                                        &mut encoder,
+                                        &mut audio_mixer,
+                                        frame,
+                                        &mut system_audio_signal,
+                                        &mut mixed_audio_signal,
+                                        &mut mixed_audio_frames,
+                                        "system_audio",
+                                    ) {
+                                        report_pump_error(
+                                            &mut pump_error_reports,
+                                            "queue_system_audio",
+                                            &e,
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    report_pump_error(
+                                        &mut pump_error_reports,
+                                        "system_audio_frame",
+                                        &e,
+                                    );
+                                }
+                            }
+                            system_audio_chunks += 1;
+                            pump_counters.note_system_audio_chunk();
+                        }
+                        None => { system_audio_rx = None; }
+                    },
+                    PumpInput::Video(maybe_v) => match maybe_v {
                         Some(s) => {
                             // Order matters: drop-while-paused FIRST, then
                             // consume the shift — a stale frame processed
@@ -5305,9 +5430,11 @@ async fn start_capture<R: Runtime>(
                                 &mut last_video_pts,
                             )
                             .and_then(|pts| {
-                                if let (Some(frame), Some(next_pts)) =
-                                    (last_video_frame.as_ref(), next_synthetic_video_pts.as_mut())
-                                {
+                                if let (true, Some(frame), Some(next_pts)) = (
+                                    fills_frame_gap(video_rx.len()),
+                                    last_video_frame.as_ref(),
+                                    next_synthetic_video_pts.as_mut(),
+                                ) {
                                     pump_repeated_video_until(
                                         &mut encoder,
                                         frame,
@@ -5363,122 +5490,8 @@ async fn start_capture<R: Runtime>(
                             }
                             break;
                         },
-                    }
-                }
-                maybe_sa = async {
-                    match system_audio_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match maybe_sa {
-                        Some(s) => {
-                            if pump_pause.is_paused() {
-                                continue;
-                            }
-                            if apply_pending_pause_shift(&pump_pause, &mut start_mach, &mach_timebase) {
-                                // Covers a pause during which the pump pulled no mic
-                                // chunk, so `note_mic_cut` never ran on a dropped one.
-                                audio_mixer.note_mic_cut();
-                            }
-                            match system_audio_frame(
-                                &s, &mach_timebase, start_mach, &mut last_system_audio_pts,
-                            ) {
-                                Ok(Some(frame)) => {
-                                    if let Err(e) = queue_mixed_audio(
-                                        &mut encoder,
-                                        &mut audio_mixer,
-                                        frame,
-                                        &mut system_audio_signal,
-                                        &mut mixed_audio_signal,
-                                        &mut mixed_audio_frames,
-                                        "system_audio",
-                                    ) {
-                                        report_pump_error(
-                                            &mut pump_error_reports,
-                                            "queue_system_audio",
-                                            &e,
-                                        );
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    report_pump_error(
-                                        &mut pump_error_reports,
-                                        "system_audio_frame",
-                                        &e,
-                                    );
-                                }
-                            }
-                            system_audio_chunks += 1;
-                            pump_counters.note_system_audio_chunk();
-                        }
-                        None => { system_audio_rx = None; }
-                    }
-                }
-                maybe_mic = async {
-                    match mic_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match maybe_mic {
-                        Some(mut chunk) => {
-                            if pump_pause.is_paused() {
-                                audio_mixer.note_mic_cut();
-                                continue;
-                            }
-                            if !audio_mixer.begin_mic_generation(chunk.generation) {
-                                continue;
-                            }
-                            if apply_pending_pause_shift(&pump_pause, &mut start_mach, &mach_timebase) {
-                                // Covers a pause during which the pump pulled no mic
-                                // chunk, so `note_mic_cut` never ran on a dropped one.
-                                audio_mixer.note_mic_cut();
-                            }
-                            let mic_muted = apply_live_mic_mute(&pump_pause, &mut chunk.samples);
-                            audio_mixer.set_mic_muted(mic_muted);
-                            pump_pause.observe_mic_samples(&chunk.samples);
-                            match mic_audio_frame(
-                                &chunk,
-                                &mach_timebase,
-                                start_mach,
-                                &mut mic_timeline,
-                                &mut mic_channel_selector,
-                                &mut mic_resampler,
-                            ) {
-                                Ok(Some(frame)) => {
-                                    if let Err(e) = queue_mixed_audio(
-                                        &mut encoder,
-                                        &mut audio_mixer,
-                                        frame,
-                                        &mut mic_audio_signal,
-                                        &mut mixed_audio_signal,
-                                        &mut mixed_audio_frames,
-                                        "mic",
-                                    ) {
-                                        report_pump_error(
-                                            &mut pump_error_reports,
-                                            "queue_mic_audio",
-                                            &e,
-                                        );
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    report_pump_error(
-                                        &mut pump_error_reports,
-                                        "mic_audio_frame",
-                                        &e,
-                                    );
-                                }
-                            }
-                            mic_chunks += 1;
-                            pump_counters.note_mic_chunk();
-                        }
-                        None => { mic_rx = None; }
-                    }
-                }
+                    },
+                },
             }
         }
 
@@ -5500,6 +5513,12 @@ async fn start_capture<R: Runtime>(
                 .saturating_mul(SAMPLE_RATE as u64)
                 .saturating_div(1_000_000)
                 .min(i64::MAX as u64) as i64;
+            if expects_system_audio {
+                system_audio_gaps.finish(target_audio_pts);
+            }
+            if expects_mic {
+                mic_gaps.finish(target_audio_pts);
+            }
             mixed_audio_frames += audio_mixer.flush_through(
                 &mut encoder,
                 &mut mixed_audio_signal,
@@ -5508,6 +5527,7 @@ async fn start_capture<R: Runtime>(
         } else {
             mixed_audio_frames += audio_mixer.flush(&mut encoder, &mut mixed_audio_signal)?;
         }
+        crate::local::take_ahead::end_audio();
         tracing::info!(
             video_frames,
             system_audio_chunks,
@@ -5527,6 +5547,8 @@ async fn start_capture<R: Runtime>(
             mic_timeline_trims = mic_timeline.trims,
             mic_timeline_backward_resyncs = mic_timeline.backward_resyncs,
             mic_timeline_stale_drops = mic_timeline.stale_drops,
+            mic_lost_ms = samples_to_ms(mic_gaps.lost),
+            system_audio_lost_ms = samples_to_ms(system_audio_gaps.lost),
             "pump: finalizing encoder"
         );
         if mixed_audio_frames > 0 && mixed_audio_signal.is_effectively_silent() {
@@ -5550,6 +5572,16 @@ async fn start_capture<R: Runtime>(
                     loopback_chunks: system_audio_chunks,
                     mic_silence: None,
                     mic_reopen: None,
+                    sound_gaps: Some(crate::capture_health::SoundGapReport {
+                        mic_lost_ms: samples_to_ms(mic_gaps.lost),
+                        loopback_lost_ms: samples_to_ms(system_audio_gaps.lost),
+                        longest_ms: samples_to_ms(mic_gaps.longest.max(system_audio_gaps.longest)),
+                        first_at_ms: [mic_gaps.first_at, system_audio_gaps.first_at]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(samples_to_ms),
+                    }),
                 }),
                 screen_capture: pump_stream_stats.as_ref().map(|stats| {
                     stats.report(
@@ -5933,6 +5965,19 @@ fn report_pump_error(
         }
         crate::repeat_error::ErrorReport::Suppress => {}
     }
+}
+
+/// Sound missing before this frame. The frame is timed in samples.
+#[cfg(target_os = "macos")]
+fn note_sound(gaps: &mut SoundGaps, frame: &ffmpeg::frame::Audio) {
+    if let Some(pts) = frame.pts() {
+        gaps.observe(pts, frame.samples());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn samples_to_ms(samples: i64) -> u64 {
+    u64::try_from(samples).unwrap_or(0) * 1_000 / SAMPLE_RATE as u64
 }
 
 #[cfg(target_os = "macos")]
@@ -6930,7 +6975,9 @@ impl LiveAudioMixer {
         // not wait for the model to read the sealed file again.
         let live = crate::local::live_stt::is_active();
         let ahead = crate::local::model_ahead::is_active();
-        if live || ahead {
+        let pieces = crate::local::take_ahead::is_active();
+        let streamed = false;
+        if live || ahead || streamed || pieces {
             if let Some(pts) = frame.pts() {
                 let left = frame.plane::<f32>(0);
                 let right = frame.plane::<f32>(1);
@@ -6946,6 +6993,9 @@ impl LiveAudioMixer {
                 }
                 if ahead {
                     crate::local::model_ahead::push(&mono, SAMPLE_RATE as u32, pts);
+                }
+                if pieces {
+                    crate::local::take_ahead::push(&mono, SAMPLE_RATE as u32, pts);
                 }
             }
         }
@@ -7305,7 +7355,12 @@ async fn start_capture<R: Runtime>(
             // the share dialog is skipped, and keep the new one it hands out.
             #[cfg(target_os = "linux")]
             crate::capture::linux::load_wayland_restore_tokens(app);
-            let started = WinScreenCapturer::start(FPS, source, video.max_height)
+            #[cfg(target_os = "linux")]
+            let start =
+                WinScreenCapturer::start(FPS, source, video.max_height, video.window_capture);
+            #[cfg(not(target_os = "linux"))]
+            let start = WinScreenCapturer::start(FPS, source, video.max_height);
+            let started = start
                 .await
                 .map_err(|e| {
                     CaptureFailure::tag(
@@ -7841,6 +7896,7 @@ async fn start_capture<R: Runtime>(
             let _ = dump.flush();
         }
         mixed_audio_frames += audio_mixer.flush(&mut encoder)?;
+        crate::local::take_ahead::end_audio();
         tracing::info!(
             mic_makeup_gain_db = 20.0 * mic_agc.peak_gain.log10(),
             video_frames,
@@ -7866,6 +7922,7 @@ async fn start_capture<R: Runtime>(
                     mic_reopen: pump_mic_reopen
                         .as_ref()
                         .and_then(|stats| stats.lock().ok().map(|stats| stats.clone())),
+                    sound_gaps: None,
                 }),
                 screen_capture: None,
                 video_encoder: Some(encoder.video_encoder_name()),
@@ -9400,6 +9457,19 @@ fn queue_win_audio(
     Ok(())
 }
 
+/// Hands one mixed frame to what transcribes the recording while it runs, as
+/// `LiveAudioMixer::emit` does on the Mac. Never blocks the pump.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn hand_to_transcriber(frame: &ffmpeg::frame::Audio) {
+    if !crate::local::take_ahead::is_active() {
+        return;
+    }
+    let Some(pts) = frame.pts() else { return };
+    let mono: Vec<f32> =
+        frame.plane::<f32>(0).iter().zip(frame.plane::<f32>(1)).map(|(l, r)| (l + r) * 0.5).collect();
+    crate::local::take_ahead::push(&mono, SAMPLE_RATE as u32, pts.max(0) as u64);
+}
+
 /// Lightweight Windows-side audio mixer: sums planar-f32-stereo frames
 /// arriving from multiple sources (mic + loopback) onto a shared timeline.
 ///
@@ -9614,6 +9684,7 @@ impl WinLiveAudioMixer {
             }
 
             self.buffer_start_pts = Some(pts + FRAME_SIZE as i64);
+            hand_to_transcriber(&frame);
             encoder.queue_audio(frame)?;
             emitted += 1;
         }
@@ -9661,6 +9732,7 @@ impl WinLiveAudioMixer {
                     *sample = slot[ch];
                 }
             }
+            hand_to_transcriber(&frame);
             encoder.queue_audio(frame)?;
             emitted += 1;
         }
@@ -12831,7 +12903,11 @@ mod linux_live_recording_tests {
         const FPS: u32 = 30;
 
         crate::capture::platform::check_source_available(source.as_ref()).expect("source");
-        let (screen, handles) = WinScreenCapturer::start(FPS, source.as_ref(), None)
+        #[cfg(target_os = "linux")]
+        let start = WinScreenCapturer::start(FPS, source.as_ref(), None, Default::default());
+        #[cfg(not(target_os = "linux"))]
+        let start = WinScreenCapturer::start(FPS, source.as_ref(), None);
+        let (screen, handles) = start
             .await
             .expect("start screen capture");
         let WinScreenCaptureHandles {

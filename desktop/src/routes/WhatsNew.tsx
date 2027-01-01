@@ -17,7 +17,7 @@ import {
 } from "../lib/bridge";
 import { flareOpacity, splitTrail, strokeFlarePath, trailSplitDistance, type StrokePoint } from "../lib/flareTrail";
 import { hotkeyKeycaps } from "../lib/hotkey";
-import { byPlatform, deviceName, isMacOS } from "../lib/platform";
+import { byPlatform, deviceName, isLinux, isMacOS } from "../lib/platform";
 import { LOCAL_EDITION, LOCAL_PROJECT_URL } from "../lib/edition";
 import {
   currentFeaturePlatform,
@@ -503,10 +503,12 @@ interface Practice {
 
 type Shortcuts = Partial<Record<RecorderShortcutAction, string>>;
 
-// Mirrors recorder_actions.rs: the Mac defaults, and one set for every other system.
+// Mirrors recorder_actions.rs: the Mac defaults, and one set for every other
+// system, but for clipboard history on Linux, where Ctrl+Shift+V is how a
+// terminal pastes.
 const DEFAULT_KEYS: Record<"annotation" | "clipboard_history" | "screenshot_area", string> = isMacOS
   ? { annotation: "Meta+Alt+KeyD", clipboard_history: "Meta+Shift+KeyV", screenshot_area: "Meta+Shift+Digit2" }
-  : { annotation: "Control+Alt+KeyD", clipboard_history: "Control+Shift+KeyV", screenshot_area: "Alt+Shift+Digit2" };
+  : { annotation: "Control+Alt+KeyD", clipboard_history: isLinux ? "Control+Alt+KeyV" : "Control+Shift+KeyV", screenshot_area: "Alt+Shift+Digit2" };
 
 /** The bound key, or the default when the list has not loaded. An action
  * switched off reads as "" and shows no keys. */

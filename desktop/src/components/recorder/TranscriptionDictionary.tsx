@@ -21,7 +21,7 @@ import { isMacOS } from "../../lib/platform";
  *  the listening limit, screen names and Learn from my edits are Mac-only;
  *  Windows and Linux get the model-only dictionary. */
 const macDictionary = isMacOS;
-import { InfoTip, SettingRow, Switch } from "./ui";
+import { HelpLine, InfoTip, SettingRow, Switch } from "./ui";
 
 const FIELD =
   "w-full rounded-xl bg-row px-3 py-2 text-[14px] text-ink-text placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-flash-500/50";
@@ -242,11 +242,12 @@ export function TranscriptionDictionary() {
       {open && (
         <div className="space-y-3">
           {model && (
-            <p className="text-[12px] leading-snug text-ink-secondary" data-testid="dictionary-model-hint">
-              {model.hearsDictionary
-                ? t("modelListens", { model: model.label })
-                : t("modelSpellingOnly", { model: model.label })}
-            </p>
+            <div data-testid="dictionary-model-hint">
+              <HelpLine
+                text={t(model.hearsDictionary ? "modelListens" : "modelSpellingOnly", { model: model.label })}
+                more={t(model.hearsDictionary ? "moreModelListens" : "moreModelSpellingOnly")}
+              />
+            </div>
           )}
           {suggestionList}
           <form onSubmit={(event) => void add(event)} className="space-y-2">
@@ -341,7 +342,7 @@ export function TranscriptionDictionary() {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1">
             <div id={`${id}-learn`} className="text-[14px] font-medium text-ink-text">{t("learnTitle")}</div>
-            <InfoTip text={[t("learnMore"), t("learnPrivacy")]} labelledBy={`${id}-learn`} />
+            <InfoTip text={[t("learnMore"), t("learnPrivacyMore")]} labelledBy={`${id}-learn`} />
           </div>
           <div className="text-[12px] leading-snug text-ink-secondary">{t("learnHint")}</div>
         </div>

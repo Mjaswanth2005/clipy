@@ -1,0 +1,24 @@
+[package]
+name = "clipy-camera-matte-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "clipy-camera-matte for the Windows camera bubble's web view."
+publish = false
+
+# Built on its own by `desktop/scripts/build-camera-matte.mjs`; no part of the
+# app's build.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+clipy-camera-matte = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

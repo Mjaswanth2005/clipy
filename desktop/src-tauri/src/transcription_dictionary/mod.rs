@@ -59,7 +59,7 @@
 //! for the rules, `screen_capture` for the native call). It runs on its own
 //! thread and never delays the take: the first live session waits for it at
 //! most `CONTEXT_WAIT` after the take started, and names that arrive later
-//! still reach the spelling pass. They live in memory (`TAKE`) until the
+//! still reach the spelling pass. They live in memory (`TAKES`) until the
 //! take's processing ends; nothing is stored, uploaded or logged but counts.
 
 pub mod learn;
@@ -117,7 +117,9 @@ struct Take {
     names: Option<Vec<String>>,
 }
 
-static TAKE: parking_lot::Mutex<Option<Take>> = parking_lot::const_mutex(None);
+/// Every take whose processing has not ended, the one recorded last at the end:
+/// a take can start while the one before it is still transcribed.
+static TAKES: parking_lot::Mutex<Vec<Take>> = parking_lot::const_mutex(Vec::new());
 static TAKE_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// Whether "Learn from my edits" is on. Absent reads as on (since
@@ -586,18 +588,23 @@ pub fn set_transcription_screen_names(
 /// Call only for a take that is starting now, never a retry (the screen has
 /// nothing to do with an old take).
 pub fn begin_take(dir: &Path) {
-    let mut take = TAKE.lock();
-    *take = None;
-    TAKE_READY.notify_all();
-    if !cfg!(target_os = "macos") || !SCREEN_NAMES.load(Ordering::Relaxed) {
+    if !cfg!(target_os = "macos") {
         return;
     }
-    *take = Some(Take {
+    let read = SCREEN_NAMES.load(Ordering::Relaxed);
+    let mut takes = TAKES.lock();
+    takes.retain(|t| t.dir != dir);
+    takes.push(Take {
         dir: dir.to_path_buf(),
         deadline: Instant::now() + CONTEXT_WAIT,
-        names: None,
+        // With the setting off it has none, and never the take's before it.
+        names: (!read).then(Vec::new),
     });
-    drop(take);
+    TAKE_READY.notify_all();
+    drop(takes);
+    if !read {
+        return;
+    }
     let thread_dir = dir.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("clipy-screen-names".into())
@@ -613,11 +620,8 @@ pub fn begin_take(dir: &Path) {
 
 /// Forgets the screen names of the take in `dir` once its processing ended.
 pub fn end_take(dir: &Path) {
-    let mut take = TAKE.lock();
-    if take.as_ref().is_some_and(|t| t.dir == dir) {
-        *take = None;
-        TAKE_READY.notify_all();
-    }
+    TAKES.lock().retain(|t| t.dir != dir);
+    TAKE_READY.notify_all();
 }
 
 #[cfg(target_os = "macos")]
@@ -651,18 +655,19 @@ fn read_screen_names() -> Vec<String> {
     Vec::new()
 }
 
-/// Hands a finished capture to its take, if that take is still current.
+/// Hands a finished capture to its take, if that take is still there.
 /// Names that arrive after the live session opened are given to the engines
 /// for the sessions they open from now on (SFSpeech rotations), and always
 /// reach the spelling pass.
 fn deliver(dir: &Path, names: Vec<String>) {
     let late = {
-        let mut take = TAKE.lock();
-        let Some(current) = take.as_mut().filter(|t| t.dir == dir) else {
+        let mut takes = TAKES.lock();
+        let newest = takes.last().is_some_and(|t| t.dir == dir);
+        let Some(take) = takes.iter_mut().find(|t| t.dir == dir) else {
             return;
         };
-        let late = Instant::now() > current.deadline && !names.is_empty();
-        current.names = Some(names);
+        let late = newest && Instant::now() > take.deadline && !names.is_empty();
+        take.names = Some(names);
         TAKE_READY.notify_all();
         late
     };
@@ -676,18 +681,20 @@ fn deliver(dir: &Path, names: Vec<String>) {
 
 /// The screen names of the take in `dir`, empty for any other take.
 fn names_for(dir: &Path) -> Vec<String> {
-    TAKE.lock()
-        .as_ref()
-        .filter(|t| t.dir == dir)
+    TAKES
+        .lock()
+        .iter()
+        .find(|t| t.dir == dir)
         .and_then(|t| t.names.clone())
         .unwrap_or_default()
 }
 
-/// The screen names of whichever take is current, without waiting.
+/// The screen names of the take recorded last, without waiting.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn current_names() -> Vec<String> {
-    TAKE.lock()
-        .as_ref()
+    TAKES
+        .lock()
+        .last()
         .and_then(|t| t.names.clone())
         .unwrap_or_default()
 }
@@ -756,18 +763,19 @@ fn to_json(strings: &[String]) -> String {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn live_contextual_strings_json() -> String {
     let names = {
-        let mut take = TAKE.lock();
-        while let Some(deadline) = take
-            .as_ref()
+        let mut takes = TAKES.lock();
+        while let Some(deadline) = takes
+            .last()
             .filter(|t| t.names.is_none())
             .map(|t| t.deadline)
         {
-            if Instant::now() >= deadline || TAKE_READY.wait_until(&mut take, deadline).timed_out()
+            if Instant::now() >= deadline || TAKE_READY.wait_until(&mut takes, deadline).timed_out()
             {
                 break;
             }
         }
-        take.as_ref()
+        takes
+            .last()
             .and_then(|t| t.names.clone())
             .unwrap_or_default()
     };
@@ -969,15 +977,37 @@ mod tests {
         assert_eq!(segments[0]["text"], "Clipy and Vercel use the cloud, claud");
     }
 
-    /// The take tests share `TAKE`; one at a time.
+    /// The take tests share `TAKES`; one at a time.
     static TAKE_TESTS: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
-    fn pending(dir: &str, wait: Duration) {
-        *TAKE.lock() = Some(Take {
+    fn take(dir: &str, wait: Duration) -> Take {
+        Take {
             dir: PathBuf::from(dir),
             deadline: Instant::now() + wait,
             names: None,
-        });
+        }
+    }
+
+    #[test]
+    fn a_take_keeps_its_screen_names_while_the_next_one_records() {
+        let _serial = TAKE_TESTS.lock();
+        let (first, second) = (Path::new("/takes/first"), Path::new("/takes/second"));
+        pending("/takes/first", Duration::from_secs(60));
+        TAKES.lock().push(take("/takes/second", Duration::from_secs(60)));
+        // The first one's arrive after the second began.
+        deliver(first, vec!["Priya".into()]);
+        deliver(second, vec!["Lagos".into()]);
+        assert_eq!(names_for(first), vec!["Priya"]);
+        assert_eq!(names_for(second), vec!["Lagos"]);
+        assert_eq!(current_names(), vec!["Lagos"]);
+        end_take(first);
+        assert!(names_for(first).is_empty());
+        assert_eq!(names_for(second), vec!["Lagos"]);
+        end_take(second);
+    }
+
+    fn pending(dir: &str, wait: Duration) {
+        *TAKES.lock() = vec![take(dir, wait)];
     }
 
     #[test]
@@ -1045,7 +1075,7 @@ mod tests {
     #[test]
     fn no_take_means_no_wait_and_no_names() {
         let _serial = TAKE_TESTS.lock();
-        *TAKE.lock() = None;
+        TAKES.lock().clear();
         let started = Instant::now();
         assert_eq!(
             live_contextual_strings_json(),

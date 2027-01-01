@@ -1,8 +1,8 @@
 {
   "name": "clipy",
   "displayName": "Clipy",
-  "version": "1.0.0",
-  "description": "Let Claude watch your screen recordings: what was said, what was shown, and the key moments. Paste a Clipy link and ask, or connect your account to search every recording.",
+  "version": "1.0.1",
+  "description": "Clipy is an AI screen recorder. This plugin lets Claude watch your recordings: what was said, what was shown, and the key moments. Paste a Clipy link and ask, or connect your account to search every recording.",
   "author": {
     "name": "Clipy",
     "url": "https://clipy.online"
@@ -15,6 +15,6 @@
   "privacyPolicyUrl": "https://clipy.online/privacy",
   "termsOfServiceUrl": "https://clipy.online/terms",
   "supportUrl": "https://clipy.online/support",
-  "keywords": ["screen-recording", "video", "transcript", "search", "bug-report", "how-to-guide", "mcp"],
+  "keywords": ["ai-screen-recorder", "screen-recording", "video", "transcript", "search", "bug-report", "how-to-guide", "mcp"],
   "mcpServers": "./.mcp.json"
 }

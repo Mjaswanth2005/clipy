@@ -16,6 +16,10 @@ pub mod live_stt;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod model_ahead;
+/// A recording's words from Clipy cloud, made while it records.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) mod take_ahead;
 /// FFmpeg reads. On macOS only `extract_pcm` is used, for a downloaded
 /// transcription model.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
@@ -29,8 +33,12 @@ pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 mod own_key;
+mod jobs;
 pub mod viewer;
 mod auto_title;
+/// Trimming a recording and taking out its pauses and "um"s, as a new
+/// recording.
+pub(crate) mod edit;
 /// Saving a recording out of its folder: the video, or the whole take as a ZIP.
 mod export;
 /// Generate: documents written from a local recording, and their Word export.
@@ -51,16 +59,13 @@ const DEVICE: &str = if cfg!(target_os = "macos") {
 } else {
     "PC"
 };
-#[cfg(target_os = "macos")]
-const TRANSCRIBING_MESSAGE: &str = "Transcribing on this Mac in the background";
-#[cfg(target_os = "windows")]
-const TRANSCRIBING_MESSAGE: &str = "Waiting for the recording to finish, then transcribing through Clipy";
 /// The AREC's statement of what leaves the machine.
 #[cfg(target_os = "macos")]
 const EVIDENCE_BOUNDARY: &str = "Video, audio and screenshots stay on this Mac. Only the transcript, sampled interactions and capture geometry are eligible to be sent to Clipy for moment selection and a title through OpenRouter.";
 #[cfg(target_os = "windows")]
 const EVIDENCE_BOUNDARY: &str = "Video and screenshots stay on this PC. A compressed copy of the audio is sent to Clipy for transcription. Clipy attempts to delete that copy after processing; interrupted uploads or failed deletions can leave it in object storage temporarily. The transcript, sampled interactions and capture geometry are eligible to be sent to Clipy for moment selection and a title through OpenRouter.";
 
+use clipy_local_edition::disclosure::{Disclosure, FILE as DISCLOSURE_FILE};
 use anyhow::{anyhow, bail, Context, Result};
 use clipy_local_edition::disclosure::BOUNDARY_INTRO;
 use serde::{Deserialize, Serialize};
@@ -69,7 +74,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
     },
     time::Duration,
 };
@@ -152,18 +156,48 @@ const AUDIO_RECLAIMED: &str = "captured audio is in recording.mp4; no intermedia
 const LEGACY_NO_SPEECH_GAP: &str = "; audio retained locally.";
 const NO_SPEECH_GAP: &str = "; the recorded audio is unchanged.";
 
-#[derive(Default)]
-pub struct LocalState {
-    busy: AtomicBool,
-    cancel: parking_lot::Mutex<Option<(Arc<AtomicBool>, PathBuf)>>,
-}
+pub use jobs::Jobs as LocalState;
 
 /// Whether a Local take is being transcribed or processed now. The updater
 /// waits for it: a restart would cut the processing short.
 #[allow(dead_code)]
 pub(crate) fn processing<R: Runtime>(app: &AppHandle<R>) -> bool {
     app.try_state::<LocalState>()
-        .is_some_and(|state| state.busy.load(Ordering::SeqCst))
+        .is_some_and(|state| state.busy())
+        || edit::saving()
+}
+
+/// What is transcribing a take right now, for the recorder's line. The
+/// window words it (`desktop/src/lib/localStage.ts`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Transcriber {
+    /// Clipy cloud, or a provider with the user's own key, by name.
+    Cloud {
+        service: String,
+        /// It did not answer, and is being asked again.
+        #[serde(default)]
+        retrying: bool,
+    },
+    /// This computer.
+    Device {
+        /// The service that could not do it, when one was asked first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<String>,
+    },
+    /// This computer, once its speech model has been downloaded.
+    Download,
+}
+
+/// What the recorder calls Clipy's own transcription.
+pub(crate) const CLIPY_CLOUD: &str = "Clipy cloud";
+
+impl Transcriber {
+    pub(crate) const HERE: Transcriber = Transcriber::Device { instead_of: None };
+
+    pub(crate) fn cloud(service: &str) -> Self {
+        Transcriber::Cloud { service: service.into(), retrying: false }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -198,6 +232,9 @@ pub struct Status {
     /// Listing recomputes it; Clipy Local on Windows only.
     #[serde(default)]
     pub transcript_retry: bool,
+    /// Set while the stage is "transcribing" and something is at work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcriber: Option<Transcriber>,
 }
 
 /// Moments whose screenshot would not decode, one AREC capture-gap line each.
@@ -665,12 +702,34 @@ fn status<R: Runtime>(app: &AppHandle<R>, dir: &Path, stage: &str, message: &str
     write_status(app, dir, stage, message, false)
 }
 
+/// The "transcribing" status, with what does it. `None` when nothing does
+/// (no key, signed out, transcription off).
+fn transcribing<R: Runtime>(
+    app: &AppHandle<R>,
+    dir: &Path,
+    by: Option<&Transcriber>,
+    message: &str,
+) -> Result<()> {
+    write_status_by(app, dir, "transcribing", message, false, by.cloned())
+}
+
 fn write_status<R: Runtime>(
     app: &AppHandle<R>,
     dir: &Path,
     stage: &str,
     message: &str,
     arec_copied: bool,
+) -> Result<()> {
+    write_status_by(app, dir, stage, message, arec_copied, None)
+}
+
+fn write_status_by<R: Runtime>(
+    app: &AppHandle<R>,
+    dir: &Path,
+    stage: &str,
+    message: &str,
+    arec_copied: bool,
+    transcriber: Option<Transcriber>,
 ) -> Result<()> {
     let status = Status {
         updated_at_ms: now_ms()?,
@@ -693,6 +752,7 @@ fn write_status<R: Runtime>(
         arec_copied,
         title: normalized_title(dir),
         transcript_retry: false,
+        transcriber,
     };
     write_json(&dir.join("status.json"), &status)?;
     if let Err(err) = app.emit(crate::types::EVENT_LOCAL_RECORDING_PROGRESS, &status) {
@@ -958,37 +1018,39 @@ pub async fn preflight<R: Runtime>(app: &AppHandle<R>) -> Result<()> {
 /// Set once Apple Speech's check has passed in this run of the app.
 static SPEECH_CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// Marks the take before its processing thread can read the marks. Returns
+/// whether it is a Show take.
+fn prepare<R: Runtime>(app: &AppHandle<R>, dir: &Path, new_take: bool) -> Result<bool> {
+    status(app, dir, "recording", "Starting local recording")?;
+    // A Show take is marked here, before its processing thread starts and
+    // picks the take's transcription (`own_key::chosen_for_take`): the talk
+    // code writes the marker too, but only after the capture has started.
+    let talk = if new_take { crate::talk::show_take_starting() } else { is_talk_take(dir) };
+    if talk && new_take {
+        mark_talk_take(dir).context("mark the Show take")?;
+    }
+    let cancel_path = dir.join("cancelled");
+    if cancel_path.exists() {
+        std::fs::remove_file(&cancel_path)?;
+    }
+    Ok(talk)
+}
+
 /// Starts the local processing job for `dir`. `new_take` is true for a take
 /// that is being recorded now and false for a retry; only a new take reads
 /// names from the screen (the screen has nothing to do with an old take).
 pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Result<()> {
     let state = app.state::<LocalState>();
-    if state.busy.swap(true, Ordering::SeqCst) {
+    let Some(cancel) = state.add(&dir, new_take, library::sealed) else {
         bail!("Wait for the current local recording to finish processing");
-    }
-    if let Err(error) = status(app, &dir, "recording", "Starting local recording") {
-        state.busy.store(false, Ordering::SeqCst);
-        return Err(error);
-    }
-    // A Show take is marked here, before its processing thread starts and
-    // picks the take's transcription (`own_key::chosen_for_take`): the talk
-    // code writes the marker too, but only after the capture has started.
-    let talk = if new_take { crate::talk::show_take_in_progress() } else { is_talk_take(&dir) };
-    if talk && new_take {
-        if let Err(error) = mark_talk_take(&dir) {
-            state.busy.store(false, Ordering::SeqCst);
-            return Err(error.context("mark the Show take"));
+    };
+    let talk = match prepare(app, &dir, new_take) {
+        Ok(talk) => talk,
+        Err(error) => {
+            state.remove(&dir);
+            return Err(error);
         }
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_path = dir.join("cancelled");
-    if cancel_path.exists() {
-        if let Err(error) = std::fs::remove_file(&cancel_path) {
-            state.busy.store(false, Ordering::SeqCst);
-            return Err(error.into());
-        }
-    }
-    *state.cancel.lock() = Some((cancel.clone(), cancel_path));
+    };
     // Names from your screen (off unless chosen in Settings): starts its own
     // thread and returns at once, before the live session below can open.
     if new_take {
@@ -1000,8 +1062,13 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
     // Not when Clipy or a provider with the user's own key transcribes the
     // take: signed in, every take but a Show take goes to Clipy
     // (`own_key::chosen_for_take`).
+    // Nor while the take before this one still finishes its own live words:
+    // this one is then transcribed from its file.
     #[cfg(target_os = "macos")]
-    if !act_run::is_one(&dir) && (stays_on_device(&dir) || !own_key::take_transcribed_elsewhere(app, talk)) {
+    if !act_run::is_one(&dir)
+        && (stays_on_device(&dir) || !own_key::take_transcribed_elsewhere(app, talk))
+        && state.take_live(&dir)
+    {
         if let Err(error) = live_stt::begin() {
             tracing::warn!("live transcription unavailable, using the recording file: {error:#}");
         }
@@ -1023,7 +1090,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
     let result = std::thread::Builder::new()
         .name("clipy-local".into())
         .spawn(move || {
-            let result = process(&thread_app, &dir, &cancel, &handle);
+            let state = thread_app.state::<LocalState>();
+            let mut told = false;
+            let turn = state.turn(&dir, &cancel, || {
+                if !told && library::sealed(&dir) {
+                    told = true;
+                    let _ = status(&thread_app, &dir, "transcribing", "Waiting for the recording before it to finish");
+                }
+            });
+            let result = match &turn {
+                Some(_) => process(&thread_app, &dir, &cancel, &handle),
+                None => Err(anyhow!("Local processing cancelled")),
+            };
             // In-app tips: a recording the user started is ready. The take's
             // folder is named by its recording id.
             if result.is_ok() && !cancel.load(Ordering::SeqCst) {
@@ -1041,11 +1119,9 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
             // worker that failed before `finish()` would otherwise leave the
             // capture pump feeding the next take into this one's recognizer.
             // A no-op when the session already finished cleanly.
-            #[cfg(target_os = "macos")]
-            {
-                live_stt::abort();
-                model_ahead::abort();
-            }
+            // Only this take's: the next one may be recording by now.
+            release_live(&thread_app, &dir);
+            take_ahead::end(&dir);
             // The take's names from the screen are only ever in memory, and
             // only until its processing ends.
             crate::transcription_dictionary::end_take(&dir);
@@ -1079,6 +1155,13 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
                             let _ = write_arec(&dir, &metadata, &transcript, &interactions, &frames,
                                 "Partial: processing failed. Saved evidence remains available; retry in Clipy for missing evidence.");
                         }
+                    } else if dir.join("recording.arec").is_file() {
+                        // Its path was pasted before the video was saved, and
+                        // the video never was (`write_preparing_arec`).
+                        let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let _ = write_arec(&dir, &json!({"recording_id": id, "duration_ms": 0}),
+                            &read_transcript(&dir).unwrap_or_default(), &read_interactions(&dir).unwrap_or(Value::Null), &[],
+                            "Partial: the video could not be saved. Nothing more will be added.");
                     }
                 }
                 // The full error, path included, stays in the log and in
@@ -1093,9 +1176,8 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
                 }
                 let _ = status(&thread_app, &dir, "failed", &message);
             }
-            let state = thread_app.state::<LocalState>();
-            *state.cancel.lock() = None;
-            state.busy.store(false, Ordering::SeqCst);
+            drop(turn);
+            state.remove(&dir);
             if !cancel.load(Ordering::SeqCst) {
                 auto_title::after_take(&thread_app, &dir);
             }
@@ -1105,34 +1187,46 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, dir: PathBuf, new_take: bool) -> Re
         // down never ran. Left alone it stays active, and every later take —
         // cloud ones included — would feed its mixed audio into a recognizer
         // nothing owns.
-        #[cfg(target_os = "macos")]
-        {
-            live_stt::abort();
-            model_ahead::abort();
-        }
+        release_live(&app, &take_dir);
+        take_ahead::end(&take_dir);
         crate::transcription_dictionary::end_take(&take_dir);
-        app.state::<LocalState>()
-            .busy
-            .store(false, Ordering::SeqCst);
+        app.state::<LocalState>().remove(&take_dir);
         return Err(error.into());
     }
     Ok(())
 }
 
+/// Stops the live engines if they are listening to the take in `dir`.
+fn release_live<R: Runtime>(app: &AppHandle<R>, dir: &Path) {
+    #[cfg(target_os = "macos")]
+    app.state::<LocalState>().release_live(dir, || {
+        live_stt::abort();
+        model_ahead::abort();
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, dir);
+}
+
+/// Cancels the take that was started last: the one being recorded.
 pub fn cancel<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(dir) = app.state::<LocalState>().newest() {
+        cancel_take(app, &dir);
+    }
+}
+
+fn cancel_take<R: Runtime>(app: &AppHandle<R>, dir: &Path) {
     // Drop the live session first: its feeder thread should stop touching the
     // speech daemon before the processing thread unwinds.
-    #[cfg(target_os = "macos")]
-    live_stt::abort();
-    if let Some((cancel, path)) = app.state::<LocalState>().cancel.lock().as_ref() {
-        cancel.store(true, Ordering::SeqCst);
-        let _ = std::fs::write(path, b"cancelled");
+    release_live(app, dir);
+    take_ahead::end(dir);
+    if app.state::<LocalState>().cancel(dir) {
+        let _ = std::fs::write(dir.join("cancelled"), b"cancelled");
     }
 }
 
 pub async fn discard<R: Runtime>(app: &AppHandle<R>, dir: PathBuf) -> Result<()> {
-    cancel(app);
-    while app.state::<LocalState>().busy.load(Ordering::SeqCst) {
+    cancel_take(app, &dir);
+    while app.state::<LocalState>().has(&dir) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     tauri::async_runtime::spawn_blocking(move || native(json!({"op":"trash", "directory":dir})))
@@ -1167,9 +1261,33 @@ pub fn finish(dir: &Path, metadata: &crate::types::RecordingMetadata) -> Result<
     write_json(&dir.join("capture.json"), &value)?;
     // Publish the handoff before releasing the worker via metadata.json.
     // Stop never waits for transcription, a network request or frame extraction.
+    let _first = FIRST_AREC.lock();
     write_arec(dir, &value, &read_transcript(dir)?, &read_interactions(dir)?, &[],
         "Preparing: video saved; transcript and frames are being added automatically. Re-read this same file for updates.")?;
     write_json(&dir.join("metadata.json"), &value)
+}
+
+/// Held while a take's first AREC is written: a Show take's paste can get
+/// there before the video is saved.
+static FIRST_AREC: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The AREC of a Show take whose path is about to be pasted while its video is
+/// still being saved, so the path always opens. Leaves one that exists alone.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn write_preparing_arec(dir: &Path, duration_ms: u64) -> Result<()> {
+    let _first = FIRST_AREC.lock();
+    if dir.join("recording.arec").exists() {
+        return Ok(());
+    }
+    let id = dir.file_name().unwrap_or_default().to_string_lossy();
+    write_arec(
+        dir,
+        &json!({"recording_id": id, "duration_ms": duration_ms}),
+        &Transcript::default(),
+        &Value::Null,
+        &[],
+        "Preparing: the video is being saved; the transcript, interactions and frames are added automatically. Re-read this same file for updates.",
+    )
 }
 
 fn read_transcript(dir: &Path) -> Result<Transcript> {
@@ -1473,7 +1591,8 @@ fn process<R: Runtime>(
     let own = own_key::chosen_for_take(app, dir);
     #[cfg(target_os = "macos")]
     let own_used = !matches!(own, own_key::OwnKey::Off);
-    status(app, dir, "transcribing", &edition::transcribing_message(app))?;
+    let (by, message) = (edition::transcriber(app), edition::transcribing_message(app));
+    transcribing(app, dir, by.as_ref(), &message)?;
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let video = dir.join("recording.mp4");
     // Windows 1.1.104 wrote takes on Intel-only PCs with an empty H.264
@@ -1519,6 +1638,11 @@ fn process<R: Runtime>(
     #[cfg(target_os = "macos")]
     let mut cloud_fallback = false;
     #[cfg(target_os = "macos")]
+    let service = match &own {
+        own_key::OwnKey::Ready { recipient, .. } => Some(own_key::service(recipient).to_string()),
+        _ => None,
+    };
+    #[cfg(target_os = "macos")]
     if own_used {
         let sent = own_key::transcribe(
             app,
@@ -1538,6 +1662,12 @@ fn process<R: Runtime>(
             tracing::warn!("cloud transcription failed, transcribing on this Mac: {error:#}");
             transcript = Transcript::default();
             cloud_fallback = true;
+            transcribing(
+                app,
+                dir,
+                Some(&Transcriber::Device { instead_of: service.clone() }),
+                &format!("Cloud transcription is not available, so this {DEVICE} is transcribing"),
+            )?;
         }
         #[cfg(not(target_os = "macos"))]
         sent?;
@@ -1545,12 +1675,18 @@ fn process<R: Runtime>(
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     local_edition_transcribe(app, dir, cancel, handle, &video, &mut transcript, &transcript_path)?;
     #[cfg(target_os = "macos")]
-    if !own_used || cloud_fallback {
-        let model = crate::transcription_models::chosen_model(app);
+    let by = Transcriber::Device { instead_of: service.filter(|_| cloud_fallback) };
+    #[cfg(target_os = "macos")]
+    let done = cloud_fallback
+        && model_after_cloud_failure(app, dir, cancel, &video, &mut transcript, &transcript_path, &by)?;
+    #[cfg(target_os = "macos")]
+    if !done && (!own_used || cloud_fallback) {
+        // After a cloud failure the model was just tried.
+        let model = crate::transcription_models::chosen_model(app).filter(|_| !cloud_fallback);
         let apple_failed = resolve_apple_outcome(
             model.is_some(),
             cancel.load(Ordering::SeqCst),
-            transcribe_on_device(app, dir, cancel, &video, &mut transcript, &transcript_path),
+            transcribe_on_device(app, dir, cancel, &video, &mut transcript, &transcript_path, &by),
         )?;
         // Apple Speech transcribes in the system language (SFSpeech uses the
         // current locale, SpeechAnalyzer its supported equivalent). A
@@ -1568,11 +1704,13 @@ fn process<R: Runtime>(
                 &transcript_path,
                 model,
                 apple_failed,
+                &by,
             )?;
         }
-        if cloud_fallback {
-            transcript.gaps.push(CLOUD_FALLBACK_GAP.to_string());
-        }
+    }
+    #[cfg(target_os = "macos")]
+    if cloud_fallback {
+        transcript.gaps.push(CLOUD_FALLBACK_GAP.to_string());
     }
     // Cleanup, then the dictionary's spelling pass, before the status leaves
     // "transcribing" (a talk take pastes the words as soon as it does). Agent
@@ -1624,6 +1762,8 @@ fn process<R: Runtime>(
         "selecting",
         "Selecting moments from text and interactions only",
     )?;
+    // The next take can have the live engines now, not after the frames.
+    release_live(app, dir);
     let interactions = read_interactions(dir)?;
     // Keep a useful local document even if the server is offline or sign-in expires.
     write_arec(
@@ -1699,7 +1839,9 @@ fn process<R: Runtime>(
         } else {
             let copied = copy_arec_path(app, dir);
             write_status(app, dir, "ready", ready_message(copied), copied)?;
-            if crate::commands::open_local_arec_enabled(app) {
+            // Not over a take that is being recorded.
+            let newest = app.state::<LocalState>().newest().is_none_or(|newest| newest == dir);
+            if newest && crate::commands::open_local_arec_enabled(app) {
                 open_viewer(app, dir);
             }
         }
@@ -1720,6 +1862,7 @@ fn transcribe_on_device<R: Runtime>(
     video: &Path,
     transcript: &mut Transcript,
     transcript_path: &Path,
+    by: &Transcriber,
 ) -> Result<()> {
     // Live transcription (started with the recording) is already consuming the
     // microphone as it is captured, so this only waits for the seal. Reading
@@ -1727,7 +1870,7 @@ fn transcribe_on_device<R: Runtime>(
     // `AVURLAsset` never sees fragments written after it was created, so the
     // asset cannot be cached and every ten-second chunk re-parses the whole
     // file twice.
-    if live_stt::is_active() {
+    if live_stt::is_active() && app.state::<LocalState>().owns_live(dir) {
         let mut announced = 0;
         // The recorder says when the pump has stopped (`end_audio`), which is
         // before the file is sealed: the live transcript can be finished then
@@ -1744,10 +1887,10 @@ fn transcribe_on_device<R: Runtime>(
             let fed = if tick % 10 == 0 { live_stt::progress_ms() / 1000 } else { 0 };
             if fed >= announced + 5 {
                 announced = fed;
-                status(
+                transcribing(
                     app,
                     dir,
-                    "transcribing",
+                    Some(by),
                     &format!("Transcribing live on this {DEVICE}; {fed} seconds done"),
                 )?;
             }
@@ -1758,7 +1901,7 @@ fn transcribe_on_device<R: Runtime>(
             live_stt::abort();
             bail!("Local processing cancelled. Saved files remain on this {DEVICE}.");
         }
-        status(app, dir, "transcribing", "Finishing the live transcript")?;
+        transcribing(app, dir, Some(by), "Finishing the live transcript")?;
         let finished = live_stt::finish();
         // Everything after this reads the sealed take, and the stop path is
         // still writing it when the audio ended early.
@@ -1810,7 +1953,7 @@ fn transcribe_on_device<R: Runtime>(
             // captured, so it is read from the start.
         }
     }
-    transcribe_from_file(app, dir, cancel, video, transcript, transcript_path)
+    transcribe_from_file(app, dir, cancel, video, transcript, transcript_path, by)
 }
 
 /// The take's length as the stop path recorded it in `metadata.json`, or
@@ -1823,6 +1966,37 @@ fn metadata_duration_ms(dir: &Path) -> Option<u64> {
         .filter(|ms| *ms > 0)
 }
 
+/// The cleanup and spelling pass of a final transcript, for words pasted
+/// before it exists.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clean_words(dir: &Path, segments: &mut Vec<Value>, language: Option<&str>) {
+    let narration = |text: &str| text.starts_with(NARRATION_PREFIX);
+    crate::transcript_cleanup::clean_segments(segments, language, narration);
+    crate::transcription_dictionary::correct_segments(dir, segments, narration);
+}
+
+/// Whether a Show take has no words of its own until it is transcribed after
+/// Stop: Clipy cloud or a provider does it, so the Mac's live pass is off.
+#[cfg(target_os = "macos")]
+pub(crate) fn show_words_come_after_stop<R: Runtime>(app: &AppHandle<R>) -> bool {
+    own_key::take_transcribed_elsewhere(app, true)
+}
+
+/// A Show take is being thrown away: its audio stops leaving this Mac now, not
+/// once the capture has wound down.
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_streaming_show() {
+}
+
+/// The words Clipy cloud heard while the Show take in `dir` was recorded (the
+/// Mac only so far).
+pub(crate) fn streamed_words(dir: &Path) -> Option<String> {
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Saves a talk take's complete live words for the paste, through the same
 /// cleanup and spelling pass as the final transcript. Best effort: without
 /// the file the paste waits for the final words.
@@ -1830,9 +2004,7 @@ fn metadata_duration_ms(dir: &Path) -> Option<u64> {
 fn save_talk_live_words(dir: &Path, transcript: &Transcript) {
     let mut segments = transcript.segments.clone();
     let language = transcript.language.clone().or_else(apple_speech_locale);
-    let narration = |text: &str| text.starts_with(NARRATION_PREFIX);
-    crate::transcript_cleanup::clean_segments(&mut segments, language.as_deref(), narration);
-    crate::transcription_dictionary::correct_segments(dir, &mut segments, narration);
+    clean_words(dir, &mut segments, language.as_deref());
     if let Err(err) = write_json(&dir.join(TALK_LIVE_WORDS), &segments) {
         tracing::warn!("talk take live words could not be saved: {err:#}");
     }
@@ -1868,7 +2040,6 @@ pub(crate) fn clipy_cloud_credentials<R: Runtime>(_app: &AppHandle<R>) -> Option
 /// its key, so a dictation can be transcribed without a local model. Clipy
 /// Local on Linux has neither.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn cloud_dictation_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
     matches!(own_key::chosen(app), own_key::OwnKey::Ready { .. })
 }
@@ -2214,6 +2385,7 @@ fn transcribe_with_model<R: Runtime>(
     transcript_path: &Path,
     model: crate::transcription_models::ChosenModel,
     apple_failed: bool,
+    by: &Transcriber,
 ) -> Result<()> {
     while !dir.join("metadata.json").exists() {
         if cancel.load(Ordering::SeqCst) {
@@ -2221,10 +2393,10 @@ fn transcribe_with_model<R: Runtime>(
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    status(
+    transcribing(
         app,
         dir,
-        "transcribing",
+        Some(by),
         &format!("Transcribing on this {DEVICE} with {}", model.label()),
     )?;
     let metadata_duration_ms = std::fs::read(dir.join("metadata.json"))
@@ -2235,7 +2407,8 @@ fn transcribe_with_model<R: Runtime>(
     // A Show take whose audio the model already worked through while it
     // recorded: only the words after the last pause are left. Anything short
     // of a complete result reads the file below, as before.
-    if let Some((pcm, ahead)) = model_ahead::finish(model) {
+    let ahead = app.state::<LocalState>().owns_live(dir).then(|| model_ahead::finish(model)).flatten();
+    if let Some((pcm, ahead)) = ahead {
         let pcm_ms = pcm.len() as u64 * 1000 / u64::from(crate::dictation::PCM_RATE);
         if model_ahead_covers(pcm_ms, metadata_duration_ms) {
             let started = std::time::Instant::now();
@@ -2319,6 +2492,35 @@ fn transcribe_with_model<R: Runtime>(
     Ok(())
 }
 
+/// The downloaded model alone, for a take the cloud could not transcribe.
+/// Someone has waited long enough by then, and the model reads the whole take
+/// at once, where Apple Speech goes through the file ten seconds at a time.
+/// False without a model, or when it failed or heard nothing: Apple is next.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn model_after_cloud_failure<R: Runtime>(
+    app: &AppHandle<R>,
+    dir: &Path,
+    cancel: &AtomicBool,
+    video: &Path,
+    transcript: &mut Transcript,
+    transcript_path: &Path,
+    by: &Transcriber,
+) -> Result<bool> {
+    let Some(model) = crate::transcription_models::chosen_model(app) else {
+        return Ok(false);
+    };
+    // `true`: nothing of Apple's to keep, so a failure is an error.
+    match transcribe_with_model(app, dir, cancel, video, transcript, transcript_path, model, true, by) {
+        Ok(()) if !transcript.segments.is_empty() => return Ok(true),
+        Ok(()) => {}
+        Err(error) if cancel.load(Ordering::SeqCst) => return Err(error),
+        Err(error) => tracing::warn!("model transcription failed, using Apple Speech: {error:#}"),
+    }
+    *transcript = Transcript::default();
+    Ok(false)
+}
+
 /// Whether the audio copied while a take recorded covers the take: within
 /// half a second of the length the stop path measured. A take whose length
 /// is unknown (0) is trusted to the copy.
@@ -2382,6 +2584,7 @@ fn transcribe_from_file<R: Runtime>(
     video: &Path,
     transcript: &mut Transcript,
     transcript_path: &Path,
+    by: &Transcriber,
 ) -> Result<()> {
     let mut waiting = false;
     loop {
@@ -2424,10 +2627,10 @@ fn transcribe_from_file<R: Runtime>(
             }
             transcript.through_ms += length;
             write_json(&transcript_path, &transcript)?;
-            status(
+            transcribing(
                 app,
                 dir,
-                "transcribing",
+                Some(by),
                 &format!(
                     "Transcribed {} seconds; catching up gently",
                     transcript.through_ms / 1000
@@ -3089,7 +3292,8 @@ fn write_arec(
     } else {
         String::new()
     };
-    let mut doc = format!("<!-- arec\nspec_version: 1.4\nprofile: recording\n-->\n\n# {heading}\n\n{OPEN_IN_APP}: {}://local/{}\n\n## Metadata\n\n- Format: AREC (Agent Recording), recording profile, saved on this device\n- Spec version: 1.4\n- Status: {completion}\n- Recording id: {}\n{description}- Duration: {} ms\n- Video: [recording.mp4](recording.mp4)\n- Audio: {audio}\n- Full transcript: [transcript.json](transcript.json)\n{meeting}- Recording metadata: [metadata.json](metadata.json)\n\n## Evidence boundaries\n\n{BOUNDARY_INTRO} {boundary}\n\n", crate::edition::deep_link_scheme(), metadata["recording_id"].as_str().unwrap_or("unknown"), metadata["recording_id"].as_str().unwrap_or("unknown"), metadata["duration_ms"]);
+    let edited = edit::arec_line(dir);
+    let mut doc = format!("<!-- arec\nspec_version: 1.4\nprofile: recording\n-->\n\n# {heading}\n\n{OPEN_IN_APP}: {}://local/{}\n\n## Metadata\n\n- Format: AREC (Agent Recording), recording profile, saved on this device\n- Spec version: 1.4\n- Status: {completion}\n- Recording id: {}\n{description}{edited}- Duration: {} ms\n- Video: [recording.mp4](recording.mp4)\n- Audio: {audio}\n- Full transcript: [transcript.json](transcript.json)\n{meeting}- Recording metadata: [metadata.json](metadata.json)\n\n## Evidence boundaries\n\n{BOUNDARY_INTRO} {boundary}\n\n", crate::edition::deep_link_scheme(), metadata["recording_id"].as_str().unwrap_or("unknown"), metadata["recording_id"].as_str().unwrap_or("unknown"), metadata["duration_ms"]);
     if let Some(section) = documents::arec_section(dir) {
         doc.push_str(&section);
     }
@@ -3274,15 +3478,68 @@ pub(crate) fn record_notes_recipient(
 /// fixed; the local edition's comes from what this recording actually sent
 /// (`disclosure.json`).
 fn evidence_boundary(dir: &Path) -> String {
+    let disclosure = disclosure_of(dir);
     if let Some(statement) = act_run::boundary(dir) {
-        return statement;
+        return statement + &disclosure.edits_statement();
     }
-    edition::read_disclosure(dir).evidence_boundary(DEVICE)
+    disclosure.evidence_boundary(DEVICE)
+}
+
+fn disclosure_of(dir: &Path) -> Disclosure {
+    Disclosure::from_bytes(std::fs::read(dir.join(DISCLOSURE_FILE)).ok().as_deref())
+}
+
+/// Records, before anything is sent, that the transcript is going to
+/// `recipient` to choose cuts for an edit: in `disclosure.json` and in the
+/// AREC, which an edited copy takes along. An error means: do not send.
+fn record_edit_recipient(dir: &Path, recipient: clipy_local_edition::disclosure::Recipient) -> Result<()> {
+    let before = evidence_boundary(dir);
+    let mut disclosure = disclosure_of(dir);
+    disclosure.add_edit(recipient);
+    let temp = dir.join(format!("{DISCLOSURE_FILE}.tmp"));
+    std::fs::write(&temp, disclosure.to_bytes()).context("save disclosure.json")?;
+    std::fs::rename(&temp, dir.join(DISCLOSURE_FILE)).context("save disclosure.json")?;
+    refresh_arec_statement(dir, &before)?;
+    // An AREC from an older version words its statement differently, so it
+    // was not found: the new sentence goes after it.
+    let arec = dir.join("recording.arec");
+    let Ok(doc) = std::fs::read_to_string(&arec) else {
+        return Ok(());
+    };
+    let sentence = disclosure.edits_statement();
+    if doc.contains(&sentence) {
+        return Ok(());
+    }
+    let end = doc
+        .find(&format!("\n{BOUNDARY_INTRO} "))
+        .and_then(|at| doc[at + 1..].find('\n').map(|end| at + 1 + end))
+        .context("recording.arec has no data statement, so nothing was sent")?;
+    let temp = dir.join("recording.arec.tmp");
+    std::fs::write(&temp, format!("{}{sentence}{}", doc[..end].trim_end_matches('\r'), &doc[end..])).context("update recording.arec")?;
+    std::fs::rename(&temp, &arec).context("update recording.arec")
 }
 
 /// Clipy Local sends nothing to Clipy, so there is nothing to switch off.
 pub(crate) fn stays_on_device(_dir: &Path) -> bool {
     false
+}
+
+/// Rewrites the AREC's data statement from `before` to the current one.
+fn refresh_arec_statement(dir: &Path, before: &str) -> Result<()> {
+    let after = evidence_boundary(dir);
+    let arec = dir.join("recording.arec");
+    let Ok(doc) = std::fs::read_to_string(&arec) else {
+        return Ok(());
+    };
+    match clipy_local_edition::disclosure::refresh_boundary(&doc, before, &after) {
+        Some(updated) => {
+            let temp = dir.join("recording.arec.tmp");
+            std::fs::write(&temp, updated).context("update recording.arec")?;
+            std::fs::rename(&temp, &arec).context("update recording.arec")?;
+        }
+        None => tracing::warn!("recording.arec has no data statement to update"),
+    }
+    Ok(())
 }
 
 fn recording_time(ms: u64) -> String {
@@ -3458,7 +3715,7 @@ fn trash_folder(dir: &Path) -> Result<()> {
 }
 
 fn sweep<R: Runtime>(app: &AppHandle<R>) -> Result<LocalListing> {
-    let busy = app.state::<LocalState>().busy.load(Ordering::SeqCst);
+    let busy = app.state::<LocalState>().busy();
     let retention_days = retention_days(app);
     let now = now_ms()?;
     let mut recordings = Vec::new();
@@ -3536,7 +3793,7 @@ pub fn set_local_retention_days(app: AppHandle, days: u32) -> Result<(), String>
 #[tauri::command]
 pub async fn delete_local_recording(app: AppHandle, id: String) -> Result<(), String> {
     let dir = directory(&app, &id).map_err(|e| e.to_string())?;
-    if app.state::<LocalState>().busy.load(Ordering::SeqCst) {
+    if app.state::<LocalState>().busy() {
         return Err("Wait for the current local recording to finish processing".into());
     }
     if !dir.is_dir() {
@@ -3563,16 +3820,8 @@ pub fn set_local_recording_kept(app: AppHandle, id: String, kept: bool) -> Resul
 
 fn is_recording_processing<R: Runtime>(app: &AppHandle<R>, dir: &Path) -> bool {
     let state = app.state::<LocalState>();
-    if !state.busy.load(Ordering::SeqCst) {
-        return false;
-    }
-    let active_dir = state
-        .cancel
-        .lock()
-        .as_ref()
-        .and_then(|(_, cancel_path)| cancel_path.parent().map(Path::to_path_buf));
-    active_dir.as_deref().is_none_or(|active| active == dir)
-        || read_status(dir).is_some_and(|s| !matches!(s.stage.as_str(), "ready" | "failed"))
+    state.has(dir)
+        || (state.busy() && read_status(dir).is_some_and(|s| !matches!(s.stage.as_str(), "ready" | "failed")))
 }
 
 /// Longest title a rename stores, in characters. The viewer and the list cap
@@ -3784,6 +4033,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_json(&dir.path().join("transcript.json"), &gap_transcript(fixable)).unwrap();
         assert!(transcript_needs_retry(dir.path()));
+    }
+
+    #[test]
+    fn a_show_takes_path_opens_before_its_video_is_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("take-1");
+        std::fs::create_dir(&dir).unwrap();
+        write_preparing_arec(&dir, 4_200).unwrap();
+        let doc = std::fs::read_to_string(dir.join("recording.arec")).unwrap();
+        assert!(doc.contains("Status: Preparing") && doc.contains("take-1") && doc.contains("4200 ms"), "{doc}");
+        // It never replaces what the recorder wrote.
+        std::fs::write(dir.join("recording.arec"), "saved").unwrap();
+        write_preparing_arec(&dir, 4_200).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("recording.arec")).unwrap(), "saved");
     }
 
     #[test]
@@ -4873,6 +5136,7 @@ mod tests {
                 arec_copied: true,
                 title: None,
                 transcript_retry: false,
+                transcriber: None,
             },
         )
         .unwrap();
