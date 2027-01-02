@@ -1,5 +1,6 @@
 import { displayContaining } from "../lib/areaSelectGeometry";
 import { formatRecordingBytes } from "../lib/byteSize";
+import { createListenerScope } from "../lib/listenerScope";
 import {
   displayLayoutKey,
   fallbackSourceForTab,
@@ -33,6 +34,7 @@ import {
   probeScreenCapture,
   describeStartError,
   discardRecoverableRecording,
+  finishUploadInBackground,
   getAppSettings,
   getEntitlement,
   type EntitlementDto,
@@ -82,6 +84,8 @@ import {
   showLocalViewer,
   showSourceHighlight,
   showWebcamBubble,
+  onPendingUploadFinished,
+  onPendingUploadsChanged,
   onPanelDismissed,
   onPanelRestored,
   signOut,
@@ -91,6 +95,7 @@ import {
   stopRecording,
   resetShortcuts,
   updateHotkey,
+  uploadPendingRecording,
   updateOpenLocalArec,
   updateCameraLook,
   updatePersistWebcamPosition,
@@ -109,6 +114,7 @@ import {
   type RecordingGateDto,
   type RecordingModeDto,
   type RecoverableRecordingDto,
+  type ShareLinkDto,
   type RecordingSettingsDto,
   type RecordingIntentDto,
   type RecordingSourceTabDto,
@@ -141,7 +147,7 @@ import { MeetingOfferBanner } from "../components/MeetingOfferBanner";
 import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, showLocalLibrary, showSettingsWindow, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
 import { useDesktopSession } from "../lib/desktopSession";
 import { hotkeyKeycaps } from "../lib/hotkey";
-import { recoveryErrorMessage } from "../lib/recoveryError";
+import { insideSentence, recoveryErrorMessage } from "../lib/recoveryError";
 import { EffectsSheet } from "../components/recorder/EffectsSheet";
 import LocalModePanel from "../components/LocalModePanel";
 import { TranscribePanel } from "../components/TranscribePanel";
@@ -149,6 +155,7 @@ import type { SettingsTab, UpdateCheckView } from "../components/recorder/Settin
 import { showRecorderFromWhatsNew } from "../lib/whatsNew";
 import { useSettingsWindowHost, type SettingsHostProps } from "../components/recorder/settingsRemote";
 import { AccountMenu } from "../components/recorder/AccountMenu";
+import { PendingUploads, isPendingUpload, needsAttention } from "../components/recorder/PendingUploads";
 import { isWindowOnlyCapture, windowOnlyCameraNote, windowSourceHint, windowSourceNote } from "../lib/windowCapture";
 import { localStageLabel } from "../lib/localStage";
 import { useDesktopT, type DesktopT } from "../lib/messages";
@@ -986,7 +993,12 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
   // which runs from a window event and must see the current values.
   const recordingFlowActiveRef = useRef(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
-  const [recoverableRecordings, setRecoverableRecordings] = useState<RecoverableRecordingDto[]>([]);
+  /** Every recording still on this computer that is not confirmed on Clipy. */
+  const [savedRecordings, setSavedRecordings] = useState<RecoverableRecordingDto[]>([]);
+  const pendingUploads = savedRecordings.filter(isPendingUpload);
+  const recoverableRecordings = savedRecordings.filter((recording) => !isPendingUpload(recording));
+  const savedNeedAttention = savedRecordings.some(needsAttention);
+  const [finishedUploads, setFinishedUploads] = useState<ShareLinkDto[]>([]);
   const [recoveryExpanded, setRecoveryExpanded] = useState(false);
   const [recoveryBusyId, setRecoveryBusyId] = useState<string | null>(null);
   const finishPermissionSetup = useCallback(() => {
@@ -1358,11 +1370,11 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     if (LOCAL_EDITION) return;
     listRecoverableRecordings()
       .then((recordings) => {
-        setRecoverableRecordings(recordings);
-        if (recordings.length === 0) setRecoveryExpanded(false);
+        setSavedRecordings(recordings);
+        if (recordings.every(isPendingUpload)) setRecoveryExpanded(false);
       })
       .catch(() => {
-        setRecoverableRecordings([]);
+        setSavedRecordings([]);
         setRecoveryExpanded(false);
       });
   }, []);
@@ -1389,6 +1401,22 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     }
   }, [state.phase, refreshRecoverableRecordings]);
 
+  useEffect(() => {
+    if (LOCAL_EDITION) return;
+    const listeners = createListenerScope();
+    listeners.add(onPendingUploadsChanged(refreshRecoverableRecordings));
+    listeners.add(onPendingUploadFinished((link) => setFinishedUploads((links) => [link, ...links].slice(0, 3))));
+    return () => listeners.dispose();
+  }, [refreshRecoverableRecordings]);
+
+  // Rust says when an upload starts and ends; in between, ask how far it is.
+  const savedUploadRunning = pendingUploads.some((recording) => !needsAttention(recording));
+  useEffect(() => {
+    if (!savedUploadRunning || state.phase !== "idle") return;
+    const timer = window.setInterval(refreshRecoverableRecordings, 3000);
+    return () => window.clearInterval(timer);
+  }, [savedUploadRunning, state.phase, refreshRecoverableRecordings]);
+
   // Mirror terminal upload failures into the persistent error line, which
   // renders in every phase — the phase-scoped sections unmount on reset, so
   // on their own the failure could flash for a frame and vanish.
@@ -1396,7 +1424,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     if (upload?.status === "failed") {
       setError(
         upload.error
-          ? t("home.upload.failedSavedError", { error: upload.error })
+          ? t("home.upload.failedSavedError", { error: insideSentence(upload.error) })
           : t("home.upload.failedSaved"),
       );
     }
@@ -2657,7 +2685,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     setError(null);
     try {
       await retryRecoverableRecording(recording.recording_id);
-      setRecoverableRecordings((current) =>
+      setSavedRecordings((current) =>
         current.filter((item) => item.recording_id !== recording.recording_id),
       );
       showToast(t("home.toast.recovered"), 5000);
@@ -2675,11 +2703,21 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
     try {
       const discarded = await discardRecoverableRecording(recording.recording_id);
       if (!discarded) return;
-      setRecoverableRecordings((current) =>
+      setSavedRecordings((current) =>
         current.filter((item) => item.recording_id !== recording.recording_id),
       );
     } catch (err) {
       setError(t("home.errors.discard", { error: String(err) }));
+    }
+  };
+
+  const handleUploadPending = async (recording: RecoverableRecordingDto) => {
+    setError(null);
+    try {
+      await uploadPendingRecording(recording.recording_id);
+      refreshRecoverableRecordings();
+    } catch (err) {
+      setError(String(err));
     }
   };
 
@@ -3033,7 +3071,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
   // Tip keeps out of the way of anything that went wrong.
   const showTip =
     !error && !sourcesError && !webcamError && !micCheckError && !diskSpaceNotice &&
-    localJob?.stage !== "failed" && recoverableRecordings.length === 0;
+    localJob?.stage !== "failed" && savedRecordings.length === 0;
 
   return (
     <main
@@ -3249,6 +3287,22 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
                 ))}
               </div>
             </section>
+          </div>
+        )}
+
+        {!LOCAL_EDITION && phase === "idle" && (pendingUploads.length > 0 || finishedUploads.length > 0) && (
+          <div className="flex-shrink-0 px-3.5 pb-2 pt-2.5">
+            <PendingUploads
+              recordings={pendingUploads}
+              finished={finishedUploads}
+              formatAge={(updatedAtMs) => formatRecoveryAge(updatedAtMs, t)}
+              onUpload={(recording) => void handleUploadPending(recording)}
+              onDiscard={(recording) => void handleDiscardRecording(recording)}
+              onDismissFinished={(link) =>
+                setFinishedUploads((links) => links.filter((item) => item.public_id !== link.public_id))
+              }
+              onError={setError}
+            />
           </div>
         )}
 
@@ -3666,10 +3720,13 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
                 {state.mic_silence_warning}
               </p>
             )}
+            {upload?.status === "waiting" && (
+              <p className="text-[11px] leading-relaxed text-ink-secondary">{t("home.upload.noConnection")}</p>
+            )}
             {upload?.status === "failed" && (
               <p className="w-full rounded-md border border-flash-500/30 bg-flash-500/10 px-3 py-2 text-left text-[11px] leading-relaxed text-flash-600">
                 {upload.error
-                  ? t("home.upload.liveStoppedError", { error: upload.error })
+                  ? t("home.upload.liveStoppedError", { error: insideSentence(upload.error) })
                   : t("home.upload.liveStopped")}
               </p>
             )}
@@ -3736,9 +3793,18 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
             {upload?.status === "failed" && (
               <p className="w-full rounded-md border border-flash-500/30 bg-flash-500/10 px-3 py-2 text-left text-[11px] leading-relaxed text-flash-600">
                 {upload.error
-                  ? t("home.upload.failedNotLostError", { error: upload.error })
+                  ? t("home.upload.failedNotLostError", { error: insideSentence(upload.error) })
                   : t("home.upload.failedNotLost")}
               </p>
+            )}
+            {!LOCAL_EDITION && !isStudioFlow && upload?.status !== "failed" && (
+              <button
+                type="button"
+                onClick={() => void finishUploadInBackground().catch((err) => setError(String(err)))}
+                className="rounded-xl border border-subtle bg-row px-4 py-2 text-xs font-semibold text-ink-text transition-colors hover:bg-row-hover"
+              >
+                {t("home.upload.inBackground")}
+              </button>
             )}
           </section>
         )}
@@ -3815,7 +3881,7 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
               />
             </div>
           )}
-          <StripButton icon="more" label={t("home.strip.more")} active={false} marked={recoverableRecordings.length > 0} onClick={() => openSettings()} />
+          <StripButton icon="more" label={t("home.strip.more")} active={false} marked={savedNeedAttention} onClick={() => openSettings()} />
         </nav>
       )}
 
@@ -3841,8 +3907,10 @@ export default function Home({ user, onCloud, initialLocal = false, onUseWithout
       {toast && (
         // z-[60] keeps the toast above every in-window layer (picker and
         // settings sit at z-50) — "You're up to date" was getting buried.
-        <div className="pointer-events-none fixed bottom-4 left-1/2 z-[60] max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-full border border-subtle bg-surface px-3.5 py-2 text-center text-xs text-ink-text shadow-lg [overflow-wrap:anywhere]">
-          {toast}
+        // Pinned to both sides, not centred from the middle, which left a
+        // sentence half the window to wrap in.
+        <div className="pointer-events-none fixed inset-x-4 bottom-4 z-[60] mx-auto w-fit rounded-2xl border border-subtle bg-surface px-3.5 py-2 text-center text-xs text-ink-text shadow-lg [overflow-wrap:anywhere]">
+          <span className="line-clamp-4">{toast}</span>
         </div>
       )}
 

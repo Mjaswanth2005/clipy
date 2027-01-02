@@ -1,115 +1,71 @@
 # Record: show Claude Code your screen
 
-Some things are faster to show than to type. This plugin gives Claude Code a
-`/record` command: it starts a Clipy screen recording on your Mac or Windows
-PC, you talk
-through what you want while you click around, you say **stop**, and Claude
-reads the recording and gets to work.
-
-<a href="https://clipy.online/video/jq4rktjwisp4"><img src="https://raw.githubusercontent.com/clipy-recorder/clipy/main/.github/assets/claude-setup-video.jpg" alt="Play the 90-second film: set up Clipy for Claude Code in one line, then show Claude your screen with /record or the Record with Clipy button"></a>
-
-[Watch the 90-second setup film](https://clipy.online/video/jq4rktjwisp4): one command
-sets up Clipy for Claude Code, then `/record` or the Record button does the rest.
+Some things are faster to show than to type. Record your screen with the
+[Clipy app](https://clipy.online/download), talk through what you want, and
+`/record` has Claude Code read the recording and get to work.
 
 ```text
-/plugin marketplace add clipy-recorder/clipy
-/plugin install record@clipy
+/plugin install record --marketplace clipy-recorder/clipy
 ```
 
-Then, in any Claude Code session on your Mac or PC:
+Then:
 
 ```text
 /record fix the bug I'm about to show you
-```
-
-Claude starts recording. Show it the problem and talk it through, then type
-`stop`. Type `cancel` instead to throw the recording away.
-
-More things to show it:
-
-```text
 /record make the settings page look like the design I'm about to show you
 /record write a how-to guide for the steps I'm about to do
-/record turn this into a bug report with steps to reproduce
+/record <path to recording.arec>
 ```
 
-The full name of the command is `/record:record`, if another plugin also has a
-`/record`. You can also hand Claude a recording you already made in Clipy:
-`/record <path to recording.arec>`.
+1. Type `/record` and what you want done.
+2. In Clipy, choose **Local** and record. Show the problem and talk it through.
+3. Stop, and paste the path Clipy copied, or just say `done`.
+
+Claude reads what you said, what you clicked and a screenshot of each moment
+that matters. The full name of the command is `/record:record`, if another
+plugin also has a `/record`.
 
 ## What you need
 
-- A Mac or Windows PC with the [Clipy app](https://clipy.online/download),
-  open and signed in. Clipy is free to start: 7-day free trial, no card needed. Or run Clipy
-  Local, the open-source edition, with no account.
-- The Clipy command line tool, version 0.20.0 or later. `clipy --version` tells
-  you if you have it. To install it, with Node.js 18.17 or later:
-
-  ```bash
-  npm i -g @clipy/cli
-  ```
-
-The first time, Clipy asks whether AI agents may start recordings. Allow it
-once and it remembers.
+The Clipy app on a Mac or a Windows PC. It is free to start: 7-day free trial, no
+card needed. Clipy Local, the
+[open-source edition](https://clipy.online/docs/clipy-local), works too, with no
+account.
 
 ## How it works
 
-```bash
-clipy session start --local --source mac-screen --mic --max 600
-clipy session stop --local
-```
+The plugin is one skill: a page of instructions for Claude. It has no script, no
+hook and no server.
 
-The Clipy app records your screen, your microphone and system audio, and keeps
-the recording on your computer. When you stop, it builds `recording.arec` next to
-the video: the transcript with timestamps, the key moments (your clicks,
-highlights and what you said about them) and a screenshot of each. Claude reads
-that file and the screenshots.
+Clipy saves each Local recording in a folder on your computer. In it,
+`recording.arec` holds the transcript with timestamps, the key moments (your
+clicks, highlights and what you said about them) and the screenshots. Claude
+reads that file and the screenshots. It is plain Markdown in
+[AREC](https://arecformat.org), an open format.
 
-AREC is the open format that makes a recording readable by AI agents, in plain
-Markdown. Version 1.4 is stable; the spec is public domain (CC0) and the
-validator is MIT. Read it at [arecformat.org](https://arecformat.org).
-
-Recordings stop by themselves after 10 minutes unless you ask Claude for
-longer (up to 29 minutes).
+If you say `done` without a path, Claude lists the newest recordings in Clipy's
+own `local-recordings` folder and takes the one you just made. It does not look
+anywhere else.
 
 ## Privacy
 
-- Clipy keeps the video and the screenshots on your computer. It does not
-  upload them unless you upload the recording yourself.
-- With the Clipy app and a signed-in account, on a Mac or a PC, the audio and
-  the words in your Clipy dictionary are sent through Clipy to its speech
-  provider, Deepgram, to make the transcript.
-  Clipy lists every provider at [clipy.online/trust](https://clipy.online/trust).
-  To keep it all on your computer, tell Claude so when you run `/record`, or run
-  `clipy speech on-device` once for every recording. A speech model on your
-  computer then writes the transcript, and nothing goes to Clipy.
-- With the Clipy app, the transcript text, the names of what you clicked, a
-  sample of your clicks, pointer movements and key presses, and the size of the
-  recorded area go to Clipy, and through it to its model provider, OpenRouter,
-  to pick the key moments and name the recording.
-  With Clipy Local, audio goes to a transcription provider only if you
-  configure one; transcript and interaction data go to a model provider only
-  if you configure one.
-- Claude reads `recording.arec` and its screenshots, so their contents become
-  part of your Claude Code conversation.
-- Recording starts when you run `/record` or tell Claude you want to show it
-  your screen. The first time, Clipy asks you to allow it. The normal Clipy
-  recording indicator is visible the whole time, and only programs running as
-  you on your computer can ask Clipy to record.
-- What it runs on your computer: the Clipy CLI. On a Mac with more than one
-  screen it also runs the system's `lsappinfo` to learn which app Claude Code
-  is in, and asks Clipy for the list of screens and open windows, only to pick
-  the screen to record. Claude sees that list; Clipy's servers do not.
-- The plugin downloads and installs nothing. It runs the `clipy` command you
-  installed, and if that is missing Claude tells you and stops.
+- The plugin sends nothing to Clipy or anyone else. It reads files that are
+  already on your computer. It does not start a recording or change a setting.
+- Claude reads `recording.arec` and the screenshots, so they become part of your
+  Claude Code conversation.
+- **What the Clipy app does when you record**, with or without this plugin: it
+  keeps the video and screenshots on your computer. When you are signed in, the
+  audio and the words in your Clipy dictionary go through Clipy to Deepgram for
+  the transcript, and the transcript, the names of what you clicked and a sample
+  of your clicks, pointer movements and key presses go through Clipy to
+  OpenRouter to pick the key moments. You can have a speech model on your
+  computer write the transcript instead. Every provider is listed at
+  [clipy.online/trust](https://clipy.online/trust).
 
 ## More
 
-- The full guide, with one-command setup and troubleshooting: [clipy.online/docs/claude-code](https://clipy.online/docs/claude-code)
-- The AREC format: [arecformat.org](https://arecformat.org)
-- Something not working? Run `clipy doctor`.
-
-Help: [clipy.online/support](https://clipy.online/support).
-[Privacy policy](https://clipy.online/privacy). [Terms](https://clipy.online/terms).
+- Local recordings: [clipy.online/docs/local-recording](https://clipy.online/docs/local-recording)
+- Help: [clipy.online/support](https://clipy.online/support)
+- [Privacy policy](https://clipy.online/privacy) and [terms](https://clipy.online/terms)
 
 License: Apache-2.0.

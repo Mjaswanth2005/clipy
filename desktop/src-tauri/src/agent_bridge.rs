@@ -948,7 +948,7 @@ async fn cmd_start(app: &AppHandle, req: BridgeRequest) -> String {
             // sentence (which names the limit and the pricing URL), not as the
             // raw JSON body wrapped in uploader breadcrumbs.
             tracing::error!("agent start_recording failed: {err:#}");
-            return err_json("start_failed", &crate::api_error::user_message(&err));
+            return err_json("start_failed", &crate::api_error::diagnostic_message(&err));
         }
     };
     let recording_id_str = recording_id.to_string();

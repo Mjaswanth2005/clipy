@@ -661,6 +661,7 @@ mod tests {
                 bytes_uploaded: 4_000,
                 backpressure: false,
                 failed: false,
+                network_blocked: false,
             }),
             ..Reading::default()
         }
@@ -753,6 +754,7 @@ mod tests {
             bytes_uploaded: 0,
             backpressure: true,
             failed: false,
+            network_blocked: false,
         });
         backed_up.pump.rejected_source_frames = 2;
         let (stats, _) = build(&take(), &fixed(), backed_up, None);
@@ -764,6 +766,7 @@ mod tests {
             bytes_uploaded: 0,
             backpressure: false,
             failed: true,
+            network_blocked: false,
         });
         let (stats, _) = build(&take(), &fixed(), failed, None);
         assert_eq!(stats.upload, "failed");

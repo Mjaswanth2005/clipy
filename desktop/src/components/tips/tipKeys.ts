@@ -187,7 +187,7 @@ export const TIP_IDS = [
   "talkIntro",
   "talkHandsFree",
   "talkHandsFreeStop",
-  "talkPoint",
+  "holdToPoint",
   "talkPasted",
   "dictateIntro",
   "dictateLearns",

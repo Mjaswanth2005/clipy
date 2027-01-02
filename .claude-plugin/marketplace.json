@@ -37,7 +37,7 @@
     {
       "name": "record",
       "source": "./plugins/record",
-      "description": "/record your screen and talk Claude through it. Claude reads the recording (transcript, key moments, screenshots) and gets to work. Stays on your computer, Mac or Windows.",
+      "description": "Record your screen with the Clipy app and talk Claude through it. /record has Claude read the recording (transcript, key moments, screenshots) and get to work. Mac or Windows.",
       "category": "productivity",
       "tags": [
         "screen-recording",

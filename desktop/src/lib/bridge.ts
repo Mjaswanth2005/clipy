@@ -64,6 +64,8 @@ export interface RecordingStateDto {
 
 export type UploadStatus =
   | "idle"
+  /** Recording to disk while Clipy's server has not answered yet. */
+  | "waiting"
   | "uploading"
   | "completing"
   | "completed"
@@ -89,6 +91,16 @@ export interface RecoverableRecordingDto {
   bytes: number;
   updated_at_ms: number;
   expires_at_ms: number;
+  /** How its upload stands. Null for a recording that never got to Stop (a
+   *  crash): only those ask to be recovered, and expire. */
+  pending: PendingUploadDto | null;
+}
+
+export interface PendingUploadDto {
+  /** `held`: the user cancelled it. `refused`: Clipy would not take it. */
+  state: "waiting" | "uploading" | "held" | "refused";
+  uploaded_bytes: number;
+  message: string | null;
 }
 
 export interface StudioRecordingDto {
@@ -459,6 +471,30 @@ export function retryRecoverableRecording(
 export function discardRecoverableRecording(recordingId: string): Promise<boolean> {
   if (LOCAL_EDITION) return cloudOnly();
   return invoke<boolean>("discard_recoverable_recording", { recordingId });
+}
+
+/** Uploads a saved recording whose upload was cancelled or refused. */
+export function uploadPendingRecording(recordingId: string): Promise<void> {
+  if (LOCAL_EDITION) return cloudOnly();
+  return invoke<void>("upload_pending_recording", { recordingId });
+}
+
+/** Lets the recorder go while the upload after Stop carries on. */
+export function finishUploadInBackground(): Promise<void> {
+  if (LOCAL_EDITION) return cloudOnly();
+  return invoke<void>("finish_upload_in_background");
+}
+
+/** The saved recordings still to upload, or how they stand, changed. */
+export function onPendingUploadsChanged(handler: () => void): Promise<UnlistenFn> {
+  if (LOCAL_EDITION) return Promise.resolve(() => {});
+  return listenIfAvailable<null>("pending-uploads-changed", () => handler());
+}
+
+/** A saved recording reached Clipy. */
+export function onPendingUploadFinished(handler: (link: ShareLinkDto) => void): Promise<UnlistenFn> {
+  if (LOCAL_EDITION) return Promise.resolve(() => {});
+  return listenIfAvailable<ShareLinkDto>("pending-upload-finished", (event) => handler(event.payload));
 }
 
 export function saveNativeStudioProject(

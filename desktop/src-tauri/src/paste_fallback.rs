@@ -2,9 +2,9 @@
 //! bottom-right corner shows the words with a Copy button
 //! (`src/routes/PasteFallback.tsx`), like Wispr Flow. Every take's text is
 //! also in the dictation history, and stays on the clipboard when the paste
-//! may not have landed, so this is a visible hint, not the only copy. When it
-//! did land, what the user had copied before goes back on the clipboard
-//! (`clipboard_swap`).
+//! may not have landed, so this is a visible hint, not the only copy. A Show
+//! take's text always stays on the clipboard; when a dictation did land, what
+//! the user had copied before goes back (`clipboard_swap`).
 //!
 //! What triggers it (`decide`, pure and tested), checked in this order:
 //! 1. The text could not be written to the clipboard.
@@ -435,6 +435,11 @@ mod mac {
         }
         let before = crate::clipboard_history::frontmost_target();
         let report = crate::clipboard_history::paste_text_reporting(app, text, target).await;
+        // Whether a paste landed is often a guess (terminals, Electron apps, all
+        // of Windows and Linux), and a Show take is hard to get back.
+        if let (TalkKind::Show, Some(paste)) = (kind, report.paste) {
+            crate::clipboard_swap::words_stay(paste, text);
+        }
         crate::clipboard_history::forget_talk_window();
         let into_clipy = report.keystroke_sent && crate::clipboard_history::clipy_is_frontmost();
         let pasted_into = crate::clipboard_history::frontmost_target();

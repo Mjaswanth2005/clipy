@@ -21,6 +21,8 @@ pub struct UploadHealth {
     /// The upload hit a terminal error; the take keeps recording to disk and
     /// nothing more will be acknowledged.
     pub failed: bool,
+    /// The network refuses Clipy's certificate; only another one helps.
+    pub network_blocked: bool,
 }
 
 pub(crate) fn video_bitrate_for_height(max_height: Option<u32>) -> usize {

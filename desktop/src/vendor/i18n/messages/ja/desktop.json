@@ -110,7 +110,10 @@
       "doNeedsModel": "Do はこのコンピューター上で話した言葉を文字にします。Clipy の設定の文字起こしで文字起こしモデルをダウンロードしてから、もう一度キーを押し続けてください。Clipy のメニューから作業を入力することもできます。",
       "practiceNotReady": "文字起こしの準備中です。少し待ってからもう一度お試しください。",
       "doScriptStep": "{of} 中 {n}：{step}",
-      "doSomeFailed": "手順は最後まで実行され、合格しなかったステップがあります。画面のカードで確認できます。"
+      "doSomeFailed": "手順は最後まで実行され、合格しなかったステップがあります。画面のカードで確認できます。",
+      "savedForLater": "録画はこのコンピューターに保存されています。接続できるようになると自動でアップロードされます。",
+      "savedUploaded": "保存していた録画が Clipy にアップロードされました。Clipy を開いてリンクをコピーできます。",
+      "savedRefused": "保存していた録画をアップロードできませんでした。Clipy を開いて理由を確認してください。"
     },
     "windowTitles": {
       "whatsNew": "Clipy の新機能",
@@ -268,7 +271,11 @@
       "doKeyWrong": "OpenRouter のキーではありません。sk-or- で始まるものを入力してください。",
       "doKeyFailed": "キーを変更できませんでした: {reason}",
       "editMusicUnreadable": "その音楽ファイルを読み込めませんでした。MP3、M4A、WAV をお試しください。",
-      "editMusicGone": "音楽が見つかりません。もう一度追加してください。"
+      "editMusicGone": "音楽が見つかりません。もう一度追加してください。",
+      "unreachable": "Clipy に接続できませんでした。接続を確認して、もう一度お試しください。",
+      "somethingWrong": "問題が発生しました。もう一度お試しいただくか、Clipy の設定から報告してください。",
+      "startFailed": "Clipy は録画を開始できませんでした。もう一度お試しいただくか、Clipy の設定から報告してください。",
+      "networkBlockedWaiting": "このネットワークは Clipy の安全な接続をブロックしています。別のネットワークに接続すると自動でアップロードされます。"
     },
     "sources": {
       "chooseInSystemDialogLinux": "システムのダイアログで選択"
@@ -1108,7 +1115,9 @@
       "studioOpens": "{status} · Studio は自動で開きます",
       "creatingLink": "リンクを作成中です。ブラウザで開きます",
       "cancelUpload": "アップロードをキャンセル",
-      "cancel": "キャンセル"
+      "cancel": "キャンセル",
+      "inBackground": "バックグラウンドで続ける",
+      "noConnection": "Clipy に接続できません。このコンピューターに保存しています。"
     },
     "toast": {
       "openingStudio": "Studio を開いています…",
@@ -1144,7 +1153,14 @@
       "sizeExpiry": "{size} · {expiry}後に自動削除",
       "recovering": "復元中…",
       "recover": "復元",
-      "discard": "破棄"
+      "discard": "破棄",
+      "waitingTitle": "{count, plural, other {アップロード待ちの録画が # 件}}",
+      "waitingBody": "このコンピューターに保存済みです。接続できるようになると自動でアップロードされます。",
+      "waiting": "アップロード待ち",
+      "uploading": "アップロード中、{percent}%",
+      "held": "アップロード停止中",
+      "uploadNow": "アップロード",
+      "uploaded": "録画が Clipy にアップロードされました"
     },
     "destination": {
       "label": "録画の保存先",

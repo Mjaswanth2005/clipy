@@ -1776,6 +1776,11 @@ pub(crate) mod tip_triggers {
     /// TalkHandsFreeStop: almost at once, after a double tap that Esc
     /// throws away straight after has had its chance.
     const HANDS_FREE_TIP_MS: u64 = 250;
+    /// HoldToPoint waits for Flare to be ready and for a card that is up to
+    /// go, checked this often...
+    const POINT_CHECK_MS: u64 = 500;
+    /// ...and this many times at most (20 s).
+    const POINT_CHECKS: u32 = 40;
     /// The tip after a paste waits this long, so the paste has landed.
     const AFTER_PASTE_MS: u64 = 1_500;
     /// And after a task of Do, so that its result is read first.
@@ -1793,7 +1798,7 @@ pub(crate) mod tip_triggers {
         pointed: bool,
         /// Set when the key ended a hold: how long it was held.
         held_ms: Option<u64>,
-        /// Flare could draw during this take (read as it stopped).
+        /// A Show take whose key is not Control, so Control can point.
         could_point: bool,
     }
 
@@ -1911,23 +1916,26 @@ pub(crate) mod tip_triggers {
             TalkKind::Dictate => seen(app, TipId::DictateIntro),
             TalkKind::Do => seen(app, TipId::DoKey),
         }
-        // No card while they talk: the tips for this take come after its
-        // paste (`pasted`). The one exception is how to stop hands-free.
+        // The tips for this take come after its paste (`pasted`), except the
+        // two that only help during it: how to stop hands-free, and pointing.
         if mode == TalkMode::HandsFree {
             hands_free(app, seq);
+        }
+        if tips::wanted(app, TipId::HoldToPoint) {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                show_pointing(&app, || still(seq, |t| t.could_point && !t.pointed)).await;
+            });
         }
     }
 
     /// The key ended the take (release, or the stop press of hands-free),
-    /// before the paste. Records how long a hold was held, and whether
-    /// Flare could draw (not on X11 without a compositor).
+    /// before the paste. Records how long a hold was held.
     pub(crate) fn take_stopping() {
-        let could_draw = crate::commands::recording_owns_cursor_trail();
         if let Some(take) = TAKE.lock().as_mut() {
             if take.mode == TalkMode::Hold && take.held_ms.is_none() {
                 take.held_ms = Some(take.started.elapsed().as_millis() as u64);
             }
-            take.could_point &= could_draw;
         }
     }
 
@@ -1947,28 +1955,36 @@ pub(crate) mod tip_triggers {
     fn hands_free(app: &AppHandle, seq: u64) {
         seen(app, TipId::TalkHandsFree);
         if tips::wanted(app, TipId::TalkHandsFreeStop) {
+            tips::hide_pointing(app);
             tips::offer_after(app, TipId::TalkHandsFreeStop, HANDS_FREE_TIP_MS, move || {
                 still(seq, |t| t.mode == TalkMode::HandsFree)
             });
         }
     }
 
-    /// Flare began (Control went down) during a recording. Called from the
-    /// Flare thread on the press only.
-    pub(crate) fn flare_started() {
-        let first = {
-            let mut take = TAKE.lock();
-            match take.as_mut() {
-                Some(take) if take.kind == TalkKind::Show && !take.pointed => {
-                    take.pointed = true;
-                    true
-                }
-                _ => false,
+    /// Shows HoldToPoint as soon as Flare can draw, while `live` holds. Never
+    /// where it cannot (a window-only recording, X11 without a compositor).
+    async fn show_pointing(app: &AppHandle, live: impl Fn() -> bool) {
+        for _ in 0..POINT_CHECKS {
+            tokio::time::sleep(std::time::Duration::from_millis(POINT_CHECK_MS)).await;
+            if !live() || !tips::wanted(app, TipId::HoldToPoint) {
+                return;
             }
-        };
-        if first && super::show_take_in_progress() {
-            if let Some(app) = APP.get() {
-                seen(app, TipId::TalkPoint);
+            if crate::commands::recording_owns_cursor_trail()
+                && tips::try_show(app, TipId::HoldToPoint).await
+            {
+                return;
+            }
+        }
+    }
+
+    /// Flare began (Control went down) during a recording. Called from the
+    /// Flare thread on the press only. It does not end HoldToPoint: Control is
+    /// also pressed for shortcuts.
+    pub(crate) fn flare_started() {
+        if let Some(take) = TAKE.lock().as_mut() {
+            if take.kind == TalkKind::Show {
+                take.pointed = true;
             }
         }
     }
@@ -2034,8 +2050,6 @@ pub(crate) mod tip_triggers {
             };
             let after = TakeSummary {
                 held_ms: take.and_then(|t| t.held_ms),
-                pointed: take.is_some_and(|t| t.pointed),
-                could_point: take.is_some_and(|t| t.could_point),
             };
             let candidates = tips_after_paste(kind, counts, after, dictate_on, clipboard_on);
             tokio::time::sleep(std::time::Duration::from_millis(AFTER_PASTE_MS)).await;
@@ -2077,9 +2091,14 @@ pub(crate) mod tip_triggers {
         if camera_only {
             return;
         }
-        if tips::wanted(app, TipId::RecordStart) {
-            tips::offer(app, TipId::RecordStart);
-        }
+        // The first recording's card says how to stop, and to point with
+        // Control; the next ones get the card about pointing alone.
+        let recording = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if !tips::try_show(&recording, TipId::RecordStart).await {
+                show_pointing(&recording, || !idle(&recording)).await;
+            }
+        });
         if tips::wanted(app, TipId::RecordDone) {
             let mut takes = USER_TAKES.lock();
             if takes.len() >= USER_TAKES_MAX {
@@ -2132,10 +2151,6 @@ pub(crate) mod tip_triggers {
     pub(crate) struct TakeSummary {
         /// A hold, and how long the key was held.
         pub held_ms: Option<u64>,
-        /// Flare was used.
-        pub pointed: bool,
-        /// A Show take where Flare could draw and the key is not Control.
-        pub could_point: bool,
     }
 
     /// The tips a sent paste may offer, in order: the first one not seen
@@ -2143,8 +2158,7 @@ pub(crate) mod tip_triggers {
     /// come one at a time, each when it fits what the user just did.
     /// `counts` includes this paste.
     /// - Show: what was pasted (first paste); hands-free after a long
-    ///   hold; pointing from the second Show take that did not point; the
-    ///   Dictate key from the third Show paste.
+    ///   hold; the Dictate key from the third Show paste.
     /// - Dictate: that it learns from edits (first dictation); hands-free
     ///   after a long hold.
     /// - Either: clipboard history from the fourth paste.
@@ -2162,9 +2176,6 @@ pub(crate) mod tip_triggers {
                 tips.push(TipId::TalkPasted);
                 if long_hold {
                     tips.push(TipId::TalkHandsFree);
-                }
-                if counts.show >= 2 && take.could_point && !take.pointed {
-                    tips.push(TipId::TalkPoint);
                 }
                 if counts.show >= 3 && dictate_on {
                     tips.push(TipId::DictateIntro);
@@ -2224,8 +2235,6 @@ pub(crate) mod tip_triggers {
 
         const SHORT: TakeSummary = TakeSummary {
             held_ms: Some(2_000),
-            pointed: false,
-            could_point: true,
         };
 
         #[test]
@@ -2237,29 +2246,14 @@ pub(crate) mod tip_triggers {
         #[test]
         fn hands_free_comes_only_after_a_long_hold() {
             let counts = PasteCounts { show: 1, all: 1 };
-            let long = TakeSummary {
-                held_ms: Some(LONG_HOLD_MS),
-                ..SHORT
-            };
+            let long = TakeSummary { held_ms: Some(LONG_HOLD_MS) };
             assert!(show(counts, long).contains(&TipId::TalkHandsFree));
             assert!(!show(counts, SHORT).contains(&TipId::TalkHandsFree));
             // A hands-free take has no hold time.
-            let free = TakeSummary { held_ms: None, ..SHORT };
+            let free = TakeSummary { held_ms: None };
             assert!(!show(counts, free).contains(&TipId::TalkHandsFree));
             let dictation = tips_after_paste(TalkKind::Dictate, counts, long, true, true);
             assert_eq!(dictation, vec![TipId::DictateLearns, TipId::TalkHandsFree]);
-        }
-
-        #[test]
-        fn pointing_from_the_second_show_take_that_did_not_point() {
-            let first = PasteCounts { show: 1, all: 1 };
-            let second = PasteCounts { show: 2, all: 2 };
-            assert!(!show(first, SHORT).contains(&TipId::TalkPoint));
-            assert!(show(second, SHORT).contains(&TipId::TalkPoint));
-            let pointed = TakeSummary { pointed: true, ..SHORT };
-            assert!(!show(second, pointed).contains(&TipId::TalkPoint));
-            let cannot = TakeSummary { could_point: false, ..SHORT };
-            assert!(!show(second, cannot).contains(&TipId::TalkPoint));
         }
 
         #[test]
@@ -2293,16 +2287,12 @@ pub(crate) mod tip_triggers {
             // Everything applies: the earlier lessons come first, and only
             // the first unseen one is offered.
             let counts = PasteCounts { show: 9, all: 9 };
-            let long = TakeSummary {
-                held_ms: Some(LONG_HOLD_MS + 1),
-                ..SHORT
-            };
+            let long = TakeSummary { held_ms: Some(LONG_HOLD_MS + 1) };
             assert_eq!(
                 show(counts, long),
                 vec![
                     TipId::TalkPasted,
                     TipId::TalkHandsFree,
-                    TipId::TalkPoint,
                     TipId::DictateIntro,
                     TipId::ClipboardHistory,
                 ]

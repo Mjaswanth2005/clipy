@@ -28,7 +28,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MIN_CLI = "0.26.0";
-const PINNED_CLI = ["npx", "-y", "@clipy/cli@0.30.0"];
+const PINNED_CLI = ["npx", "-y", "@clipy/cli@0.31.1"];
 const SPACES = "/tmp/t3os-spaces";
 /** t3os's always-on screen. People and every agent can use it. */
 const T3OS_SHARED_SCREEN = 99;

@@ -609,7 +609,7 @@ export function TipArt(props: ArtProps) {
     case "talkHandsFreeStop":
       art = hasKey(talkKeyFor(props.tip)) ? <HandsFreeStopArt {...props} /> : <TalkIntroArt {...props} />;
       break;
-    case "talkPoint":
+    case "holdToPoint":
       art = <PointArt {...props} />;
       break;
     case "talkPasted":

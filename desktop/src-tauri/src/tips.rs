@@ -1,8 +1,9 @@
 //! In-app tips: small cards in the bottom-right corner that teach a feature
 //! the moment it is in use ("hold Option to talk", "double-tap for
 //! hands-free", "hold Control to point"), separate from first-run setup
-//! (`onboarding.rs`). Each tip shows once; Settings → Advanced turns tips
-//! off, shows them all again, or previews any one of them.
+//! (`onboarding.rs`). Each tip shows once, except HoldToPoint, which shows
+//! in up to `POINT_SHOWINGS` takes until "Got it" is pressed; Settings →
+//! Advanced turns tips off, shows them all again, or previews any of them.
 //!
 //! Triggers (talk.rs, the recording code) call `offer`, `offer_after`,
 //! `mark_seen` and `wanted`. None of them blocks or fails the caller: the
@@ -21,10 +22,11 @@
 //!   dropped. The tip stays unseen, so the same moment offers it again.
 //! - At least `SPACING_SECS` between two cards, across launches
 //!   (`tips_last_shown`). Only an urgent tip (`TipId::urgent`: how to stop
-//!   a hands-free take, and that an update changed a key) skips the
-//!   spacing.
+//!   a hands-free take, how to point, and that an update changed a key)
+//!   skips the spacing.
 //! - The triggers (`talk::tip_triggers`) offer at most one tip per moment,
-//!   and none in the middle of a take except how to stop it.
+//!   and none in the middle of a take except how to stop it and how to
+//!   point.
 //! - On Linux nothing keeps a window out of a screen capture, so no card
 //!   shows while a recording or a Talk Show take is under way, and a card
 //!   up when a take starts hides and goes back to unseen.
@@ -55,6 +57,12 @@ pub(crate) const LAST_SHOWN_STORE: &str = "tips_last_shown";
 pub(crate) const ENABLED_STORE: &str = "tips_enabled";
 /// Store key: ids of tips already shown, as a JSON array of strings.
 pub(crate) const SEEN_STORE: &str = "tips_seen";
+/// Store key: how many takes HoldToPoint was read in.
+pub(crate) const POINT_SHOWN_STORE: &str = "tips_point_shown";
+/// HoldToPoint is done after this many takes, or at "Got it".
+const POINT_SHOWINGS: u64 = 3;
+/// A card up for less than this was not read, so it is not one of them.
+const READ_MS: u64 = 3_000;
 
 /// Every tip, in the order a new user meets them. The id string is what the
 /// card page keys its copy and illustration on (`desktop.tips.<id>`).
@@ -70,8 +78,9 @@ pub(crate) enum TipId {
     /// The first hands-free take: press the key again to paste, Esc to throw
     /// it away.
     TalkHandsFreeStop,
-    /// A Show take running for a few seconds: hold Control to point (Flare).
-    TalkPoint,
+    /// A screen recording or Show take began: hold Control to point (Flare).
+    /// Goes away when the take does.
+    HoldToPoint,
     /// The first Show take that pasted: the words plus the recording's path
     /// went in; an agent can open it.
     TalkPasted,
@@ -105,7 +114,7 @@ impl TipId {
         TipId::TalkIntro,
         TipId::TalkHandsFree,
         TipId::TalkHandsFreeStop,
-        TipId::TalkPoint,
+        TipId::HoldToPoint,
         TipId::TalkPasted,
         TipId::DictateIntro,
         TipId::DictateLearns,
@@ -122,7 +131,7 @@ impl TipId {
             TipId::TalkIntro => "talkIntro",
             TipId::TalkHandsFree => "talkHandsFree",
             TipId::TalkHandsFreeStop => "talkHandsFreeStop",
-            TipId::TalkPoint => "talkPoint",
+            TipId::HoldToPoint => "holdToPoint",
             TipId::TalkPasted => "talkPasted",
             TipId::DictateIntro => "dictateIntro",
             TipId::DictateLearns => "dictateLearns",
@@ -135,10 +144,13 @@ impl TipId {
         }
     }
 
-    /// Skips the spacing between cards: how to stop a hands-free take, and
-    /// that a key changed, which someone may need to know right now.
+    /// Skips the spacing between cards: how to stop a hands-free take and how
+    /// to point, which only help during the take, and that a key changed.
     pub(crate) fn urgent(self) -> bool {
-        matches!(self, TipId::TalkHandsFreeStop | TipId::DoKey | TipId::TalkKeys)
+        matches!(
+            self,
+            TipId::TalkHandsFreeStop | TipId::HoldToPoint | TipId::DoKey | TipId::TalkKeys
+        )
     }
 
     pub(crate) fn parse(id: &str) -> Option<TipId> {
@@ -289,6 +301,11 @@ fn may_show(card_up: bool, blocked: bool, urgent: bool, since_last_secs: Option<
         return false;
     }
     urgent || since_last_secs.is_none_or(|since| since >= SPACING_SECS)
+}
+
+/// Whether HoldToPoint is done once `shown` takes have had it.
+fn point_learned(shown: u64) -> bool {
+    shown >= POINT_SHOWINGS
 }
 
 fn since(last: Option<u64>, now: u64) -> Option<u64> {
@@ -505,6 +522,29 @@ fn set_seen(app: &AppHandle, tip: TipId, seen: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Counts a take HoldToPoint was read in; the last one marks it seen.
+fn count_point_showing(app: &AppHandle) {
+    let shown = {
+        let _guard = STORE_LOCK.lock();
+        let shown = app
+            .store(crate::commands::SETTINGS_STORE)
+            .ok()
+            .and_then(|store| store.get(POINT_SHOWN_STORE))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            + 1;
+        if let Err(err) = write_store(app, |store| {
+            store.set(POINT_SHOWN_STORE, serde_json::json!(shown))
+        }) {
+            tracing::warn!("pointing tip count not saved: {err}");
+        }
+        shown
+    };
+    if point_learned(shown) {
+        mark_seen(app, TipId::HoldToPoint);
+    }
+}
+
 // ---------- Public entry points for triggers ----------
 
 /// Offers `tip`: shows it if tips are on, it was not shown before and
@@ -512,7 +552,9 @@ fn set_seen(app: &AppHandle, tip: TipId, seen: bool) -> Result<(), String> {
 /// caller and never fails it.
 pub(crate) fn offer(app: &AppHandle, tip: TipId) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { try_show(&app, tip).await });
+    tauri::async_runtime::spawn(async move {
+        try_show(&app, tip).await;
+    });
 }
 
 /// Offers the first of `tips` that is still wanted, and none of the
@@ -541,6 +583,20 @@ pub(crate) fn offer_after(
     });
 }
 
+/// Hides a HoldToPoint card a take raised, so a tip that matters more during
+/// the take can show.
+pub(crate) fn hide_pointing(app: &AppHandle) {
+    let seq = STATE
+        .lock()
+        .current
+        .as_ref()
+        .filter(|card| !card.dto.preview && card.dto.id == TipId::HoldToPoint.as_str())
+        .map(|card| card.dto.seq);
+    if seq.is_some() {
+        hide_card(app, seq);
+    }
+}
+
 /// Records `tip` as shown without showing it (its lesson was learned some
 /// other way, for example a Dictate take before the Dictate intro).
 pub(crate) fn mark_seen(app: &AppHandle, tip: TipId) {
@@ -554,9 +610,10 @@ pub(crate) fn wanted(app: &AppHandle, tip: TipId) -> bool {
     should_show(read_enabled(app), is_seen(app, tip), false)
 }
 
-async fn try_show(app: &AppHandle, tip: TipId) {
+/// Returns whether the card went up.
+pub(crate) async fn try_show(app: &AppHandle, tip: TipId) -> bool {
     if !wanted(app, tip) {
-        return;
+        return false;
     }
     let is_blocked = blocked(app);
     let since_last = since(read_last_shown(app), unix_now());
@@ -565,14 +622,16 @@ async fn try_show(app: &AppHandle, tip: TipId) {
         let card_up = state.current.is_some() || state.reserved;
         if !may_show(card_up, is_blocked, tip.urgent(), since_last) {
             tracing::debug!(tip = tip.as_str(), card_up, blocked = is_blocked, "tip offer dropped");
-            return;
+            return false;
         }
         state.reserved = true;
     }
-    if let Err(err) = show_card(app, tip, false).await {
+    let shown = show_card(app, tip, false).await;
+    STATE.lock().reserved = false;
+    if let Err(err) = &shown {
         tracing::warn!(tip = tip.as_str(), "tip could not be shown: {err}");
     }
-    STATE.lock().reserved = false;
+    shown.is_ok()
 }
 
 /// Whether no card may go on screen now (setup is open, or a capture).
@@ -812,7 +871,9 @@ async fn show_card(app: &AppHandle, tip: TipId, preview: bool) -> Result<(), Str
         }
         return Err(err);
     }
-    if !preview {
+    // HoldToPoint is counted once it was up long enough (`auto_hide`), and does
+    // not hold back the tip that follows the take.
+    if !preview && tip != TipId::HoldToPoint {
         if let Err(err) = set_seen(app, tip, true) {
             tracing::warn!(tip = tip.as_str(), "tip shown but not marked seen: {err}");
         }
@@ -825,7 +886,8 @@ async fn show_card(app: &AppHandle, tip: TipId, preview: bool) -> Result<(), Str
     }
     tracing::info!(tip = tip.as_str(), preview, "tip shown");
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { auto_hide(app, seq).await });
+    let pointing = tip == TipId::HoldToPoint && !preview;
+    tauri::async_runtime::spawn(async move { auto_hide(app, seq, pointing).await });
     Ok(())
 }
 
@@ -833,8 +895,10 @@ fn current_seq() -> Option<u64> {
     STATE.lock().current.as_ref().map(|c| c.dto.seq)
 }
 
-async fn auto_hide(app: AppHandle, seq: u64) {
+/// `pointing`: a HoldToPoint card raised by a take.
+async fn auto_hide(app: AppHandle, seq: u64, pointing: bool) {
     let shown = Instant::now();
+    let mut counted = false;
     let mut hover = HoverWatch::default();
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -849,6 +913,17 @@ async fn auto_hide(app: AppHandle, seq: u64) {
         if capture_blocks(&app) {
             interrupt(&app, seq);
             return;
+        }
+        if pointing {
+            if !counted && shown.elapsed().as_millis() as u64 >= READ_MS {
+                counted = true;
+                count_point_showing(&app);
+            }
+            // The take is over: Control no longer points.
+            if !crate::commands::recording_owns_cursor_trail() {
+                hide_card(&app, Some(seq));
+                return;
+            }
         }
         // A pop-up may have come up in the corner since: stay above it.
         place_current(&app, false);
@@ -987,7 +1062,13 @@ pub fn get_tip() -> Option<TipDto> {
 /// "Got it" or the close button: hides the card (`seq` guards a stale click).
 #[tauri::command]
 pub fn dismiss_tip(app: AppHandle, seq: u64) {
+    let pointing = STATE.lock().current.as_ref().is_some_and(|card| {
+        card.dto.seq == seq && !card.dto.preview && card.dto.id == TipId::HoldToPoint.as_str()
+    });
     hide_card(&app, Some(seq));
+    if pointing {
+        mark_seen(&app, TipId::HoldToPoint);
+    }
 }
 
 /// The card's action button (for example "Open Settings" on Linux's intro).
@@ -1056,6 +1137,7 @@ pub fn reset_tips(app: AppHandle) -> Result<TipsSettingsDto, String> {
             store.set(ENABLED_STORE, serde_json::json!(true));
             store.set(SEEN_STORE, serde_json::json!([]));
             store.delete(LAST_SHOWN_STORE);
+            store.delete(POINT_SHOWN_STORE);
         })?;
     }
     emit_settings(&app);
@@ -1140,7 +1222,7 @@ mod tests {
         for tip in [
             TipId::TalkHandsFree,
             TipId::TalkHandsFreeStop,
-            TipId::TalkPoint,
+            TipId::HoldToPoint,
             TipId::TalkPasted,
             TipId::DictateIntro,
             TipId::RecordStart,
@@ -1166,11 +1248,25 @@ mod tests {
     }
 
     #[test]
-    fn only_how_to_stop_hands_free_and_a_new_do_key_are_urgent() {
+    fn only_tips_for_the_running_take_and_new_keys_are_urgent() {
         for tip in TipId::ALL {
-            let urgent = [TipId::TalkHandsFreeStop, TipId::DoKey, TipId::TalkKeys].contains(&tip);
+            let urgent = [
+                TipId::TalkHandsFreeStop,
+                TipId::HoldToPoint,
+                TipId::DoKey,
+                TipId::TalkKeys,
+            ]
+            .contains(&tip);
             assert_eq!(tip.urgent(), urgent, "{tip:?}");
         }
+    }
+
+    #[test]
+    fn how_to_point_is_done_after_three_takes() {
+        assert!(!point_learned(0));
+        assert!(!point_learned(2));
+        assert!(point_learned(3));
+        assert!(point_learned(4));
     }
 
     #[test]

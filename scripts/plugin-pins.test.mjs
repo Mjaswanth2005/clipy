@@ -7,7 +7,8 @@
  *
  * The record and watch plugins, which are submitted to that directory, run no
  * package at all: it refuses a plugin that runs a little-known package, pinned
- * or not. They use the `clipy` command the user installed.
+ * or not, and a plugin that has the user install one. So they do not use the
+ * Clipy CLI at all.
  *
  * When a new @clipy/cli is released, bump every pin in plugins/ together.
  */
@@ -57,6 +58,9 @@ for (const file of files.filter((f) => /^plugins\/(record|watch)\//.test(relativ
   const hit = banned.exec(readFileSync(file, "utf8"));
   if (hit) installs.push(`${rel}: "${hit[0]}" makes the Claude plugin directory refuse this plugin`);
 }
+for (const file of files.filter((f) => /^plugins\/(record|watch)\//.test(relative(root, f).replaceAll("\\", "/")))) {
+  assert.doesNotMatch(readFileSync(file, "utf8"), /@clipy\/cli|\bclipy (?:context|session|sources|local|models|speech|login|doctor)\b/, `${relative(root, file)}: this plugin must not use the Clipy CLI`);
+}
 assert.deepEqual(installs, [], installs.join("\n"));
 const cli = [...(versions.get("@clipy/cli") ?? [])];
 const distinct = new Set(cli.map((v) => v.split(" ")[0]));
@@ -74,7 +78,6 @@ const compare = (a, b) => {
 };
 const minimums = [
   ["plugins/clipy-record/hooks/register.tsx", new RegExp(`const MIN_VERSION = '${VERSION}'`)],
-  ["plugins/record/skills/record/SKILL.md", new RegExp(`version is\\s+${VERSION}\\s+or later`)],
   ["plugins/clipy-record/README.md", new RegExp(`needs version\\s+${VERSION}\\s+or later`)],
 ].map(([rel, re]) => {
   const match = re.exec(readFileSync(join(root, rel), "utf8"));

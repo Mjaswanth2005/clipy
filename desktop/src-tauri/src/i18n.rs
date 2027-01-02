@@ -148,7 +148,13 @@ fn fill<V: AsRef<str>>(mut text: String, values: &[(&str, V)]) -> String {
 /// the Windows-only call sites need no change. Anything else (an error chain,
 /// a server refusal, which the server translates itself) is returned as is.
 pub fn localize_message(english: &str) -> String {
-    let code = tables()
+    known_message(english).unwrap_or_else(|| english.to_string())
+}
+
+/// The translation of a sentence written for people, or `None` for any other
+/// text.
+pub fn known_message(english: &str) -> Option<String> {
+    tables()
         .get(DEFAULT_LOCALE)
         .and_then(|table| table.get("errors"))
         .and_then(Value::as_object)
@@ -157,11 +163,8 @@ pub fn localize_message(english: &str) -> String {
                 .iter()
                 .find(|(_, value)| value.as_str() == Some(english))
                 .map(|(key, _)| key.clone())
-        });
-    match code {
-        Some(code) => t(&format!("errors.{code}")),
-        None => english.to_string(),
-    }
+        })
+        .map(|code| t(&format!("errors.{code}")))
 }
 
 /// True when `english` is a known sentence with a `native.errors` code, so

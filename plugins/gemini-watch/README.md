@@ -51,16 +51,10 @@ No Clipy account and no login. YouTube captions and Loom transcripts are fetched
 on your machine. To take the screenshots for a YouTube or Loom link, a copy of
 the video (720p at most, with its sound) is downloaded to your machine and cut
 there with ffmpeg; it stays in the import's folder so you can watch it. A `--local` file import transcribes on your machine with an
-on-device model, and so does an X post, whose video is downloaded to your
-machine from X's public embed service with no X account. Nothing is uploaded to Clipy unless you add `--sync` (which
+on-device model, and so does the video of an X post. An X post
+needs no X account, but it needs a free Clipy account: X rarely shows a post to a
+signed-out reader, so the command sends the post's link, and nothing else, to
+Clipy's server, which reads it whole (`--local` turns this off). Your files are never uploaded to Clipy unless you add `--sync` (which
 needs an account).
-
-## Kept in sync with the Claude skill
-
-`commands/watch.toml` is generated from the Claude skill at
-[`plugins/watch/skills/watch/SKILL.md`](../watch/skills/watch/SKILL.md) by
-`scripts/gen-gemini-watch.mjs`, so the two never drift. `pnpm test:plugins`
-fails if the generated command is out of date, so edit the skill and
-regenerate — never edit `watch.toml` by hand.
 
 License: Apache-2.0.

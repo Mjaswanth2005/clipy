@@ -110,7 +110,10 @@
       "doNeedsModel": "Do convierte tus palabras en texto en este equipo. Descarga un modelo de transcripción en Ajustes de Clipy, Transcripción y vuelve a mantener pulsada la tecla. También puedes escribir una tarea desde el menú de Clipy.",
       "practiceNotReady": "La transcripción todavía se está preparando. Inténtalo de nuevo en un momento.",
       "doScriptStep": "{n} de {of}: {step}",
-      "doSomeFailed": "Tu guion llegó al final y algunos pasos no pasaron. La tarjeta en pantalla dice cuáles."
+      "doSomeFailed": "Tu guion llegó al final y algunos pasos no pasaron. La tarjeta en pantalla dice cuáles.",
+      "savedForLater": "Tu grabación está guardada en este equipo. Se sube sola cuando tu conexión lo permita.",
+      "savedUploaded": "Tu grabación guardada ya está en Clipy. Abre Clipy para copiar su enlace.",
+      "savedRefused": "No se pudo subir una grabación guardada. Abre Clipy para ver por qué."
     },
     "windowTitles": {
       "whatsNew": "Novedades de Clipy",
@@ -268,7 +271,11 @@
       "doKeyWrong": "Eso no es una clave de OpenRouter. Empiezan por sk-or-.",
       "doKeyFailed": "La clave no se ha cambiado: {reason}",
       "editMusicUnreadable": "Clipy no pudo leer ese archivo de música. Prueba con un MP3, M4A o WAV.",
-      "editMusicGone": "La música ya no está. Añádela de nuevo."
+      "editMusicGone": "La música ya no está. Añádela de nuevo.",
+      "unreachable": "No se pudo conectar con Clipy. Comprueba tu conexión e inténtalo de nuevo.",
+      "somethingWrong": "Algo salió mal. Inténtalo de nuevo o repórtalo en los Ajustes de Clipy.",
+      "startFailed": "Clipy no pudo empezar a grabar. Inténtalo de nuevo o repórtalo en los Ajustes de Clipy.",
+      "networkBlockedWaiting": "Esta red bloquea la conexión segura de Clipy. La grabación se sube sola en otra red."
     },
     "sources": {
       "chooseInSystemDialogLinux": "Elegir en el cuadro de diálogo del sistema"
@@ -1108,7 +1115,9 @@
       "studioOpens": "{status} · Studio se abre automáticamente",
       "creatingLink": "Creando tu enlace, se abrirá en tu navegador",
       "cancelUpload": "Cancelar subida",
-      "cancel": "Cancelar"
+      "cancel": "Cancelar",
+      "inBackground": "Terminar en segundo plano",
+      "noConnection": "No se puede conectar con Clipy. Guardando en este equipo."
     },
     "toast": {
       "openingStudio": "Abriendo Studio…",
@@ -1144,7 +1153,14 @@
       "sizeExpiry": "{size} · se borra automáticamente en {expiry}",
       "recovering": "Recuperando…",
       "recover": "Recuperar",
-      "discard": "Descartar"
+      "discard": "Descartar",
+      "waitingTitle": "{count, plural, one {# grabación por subir} other {# grabaciones por subir}}",
+      "waitingBody": "Todo está guardado en este equipo y se sube solo cuando tu conexión lo permita.",
+      "waiting": "Esperando para subir",
+      "uploading": "Subiendo, {percent}%",
+      "held": "Subida detenida",
+      "uploadNow": "Subir",
+      "uploaded": "Tu grabación está en Clipy"
     },
     "destination": {
       "label": "Destino de la grabación",

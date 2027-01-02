@@ -20,6 +20,16 @@ pub struct UploaderHandle {
     pub abort: Box<dyn FnOnce() -> tokio::task::JoinHandle<Result<()>> + Send>,
     pub cancel: Arc<dyn Fn() + Send + Sync>,
     pub health: Arc<dyn Fn() -> UploadHealth + Send + Sync>,
+    pub pulse: Arc<dyn Fn() -> UploadPulse + Send + Sync>,
+    pub quieten: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Same shape as the official type. Never constructed here.
+#[allow(dead_code)]
+pub struct UploadPulse {
+    pub opened: bool,
+    pub quiet_for: std::time::Duration,
+    pub sent: bool,
 }
 
 /// Same shape as the official type. Never constructed here.

@@ -649,6 +649,8 @@ struct ActiveRecording {
     mode: crate::types::RecordingMode,
     webcam: Option<WebcamCaptureDto>,
     audio: AudioOptionsDto,
+    /// The height asked for, which an upload resumed later names again.
+    max_height: Option<u32>,
 
     /// Signals the pump task to flush and exit.
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -717,6 +719,32 @@ pub struct RecordingController {
     /// The Local take whose Upload to Clipy owns the upload right now, so
     /// its Cancel never reaches a recording or another upload.
     local_take_upload: Arc<Mutex<Option<String>>>,
+    /// Someone (an agent) is waiting for this take's link, so Stop waits for
+    /// the upload however slow the connection is.
+    wait_for_link: Arc<std::sync::atomic::AtomicBool>,
+    /// The user chose not to wait for the upload after Stop.
+    let_upload_go: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// After Stop, how long an upload that is getting nowhere keeps the recorder
+/// before it goes on out of sight (`upload_queue.rs`).
+const STALLED_UPLOAD: Duration = Duration::from_secs(20);
+/// The same when Clipy never answered since the take began.
+const UNREACHED_UPLOAD: Duration = Duration::from_secs(4);
+
+/// The same once every part is in and the link is all that is missing.
+const LINK_COMING: Duration = Duration::from_secs(60);
+
+/// Whether Stop should give up waiting for the link and hand the upload on.
+fn upload_gets_nowhere(pulse: crate::upload::UploadPulse, since_stop: Duration) -> bool {
+    let limit = match (pulse.opened, pulse.sent) {
+        (_, true) => LINK_COMING,
+        (true, false) => STALLED_UPLOAD,
+        (false, false) => UNREACHED_UPLOAD,
+    };
+    // Time spent quiet before Stop does not count: a paused take sends
+    // nothing for as long as it is paused.
+    pulse.quiet_for.min(since_stop) >= limit
 }
 
 /// `stop()` called with nothing recording: a double Stop (tray, hotkey and
@@ -765,6 +793,8 @@ impl RecordingController {
             upload_cancel: Arc::new(Mutex::new(None)),
             start_restart_gate: Arc::new(tokio::sync::Mutex::new(())),
             local_take_upload: Arc::new(Mutex::new(None)),
+            wait_for_link: Arc::default(),
+            let_upload_go: Arc::default(),
         }
     }
 
@@ -781,6 +811,32 @@ impl RecordingController {
     /// Idle. Restart-to-update gates on this, not just the phase.
     pub fn upload_in_flight(&self) -> bool {
         self.upload_cancel.lock().is_some()
+    }
+
+    /// Waits for the upload after Stop. `None` once it should carry on out of
+    /// sight instead: the connection is getting nowhere, or the user said so.
+    async fn wait_for_upload(
+        &self,
+        upload: &mut JoinHandle<Result<ShareLinkDto>>,
+        pulse: &(dyn Fn() -> crate::upload::UploadPulse + Send + Sync),
+    ) -> Option<std::result::Result<Result<ShareLinkDto>, tokio::task::JoinError>> {
+        use std::sync::atomic::Ordering;
+        let stopped_at = Instant::now();
+        self.let_upload_go.store(false, Ordering::SeqCst);
+        let mut look = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                result = &mut *upload => return Some(result),
+                _ = look.tick() => {
+                    if self.let_upload_go.load(Ordering::SeqCst)
+                        || (!self.wait_for_link.load(Ordering::SeqCst)
+                            && upload_gets_nowhere(pulse(), stopped_at.elapsed()))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     pub fn last_share_link(&self) -> Option<ShareLinkDto> {
@@ -1558,11 +1614,13 @@ impl RecordingController {
                 crate::types::RecordingMode::Instant => {
                     if let Some(uploader) = active.uploader.take() {
                         *self.upload_cancel.lock() = Some(uploader.cancel.clone());
-                        let handle = (uploader.finish)();
+                        let mut handle = (uploader.finish)();
+                        let waited = self.wait_for_upload(&mut handle, &*uploader.pulse).await;
                         // Record the ACTUAL terminal outcome (not the early
                         // link) so the agent bridge can report real
                         // success/failure to the CLI. Keyed by recording id.
-                        match handle.await {
+                        // Clipy Local uploads nothing, so it always has one.
+                        match waited.unwrap_or_else(|| Ok(Err(anyhow!("no upload")))) {
                             Ok(Ok(share)) => {
                                 tracing::info!(url = %share.url, mode = ?mode, "share link ready");
                                 *self.last_share_link.lock() = Some(share.clone());
@@ -1585,6 +1643,9 @@ impl RecordingController {
                                         crate::capture::failure::NETWORK_BLOCKED_RECOVER,
                                     );
                                 }
+                                // What people and agents read is the
+                                // sentence; the chain is in the log above.
+                                let message = crate::api_error::user_message(&err);
                                 *self.last_upload_outcome.lock() =
                                     Some((recording_id.clone(), Err(message.clone())));
                                 instant_upload_error = Some(message);
@@ -1679,7 +1740,7 @@ impl RecordingController {
             // cancel from a failure (the message text is unchanged).
             if instant_upload_cancelled {
                 return Err(anyhow::Error::new(crate::upload::UploadCancelled)
-                    .context("recording saved locally but upload did not complete"));
+                    .context("recording saved locally, upload cancelled"));
             }
             if let Some(blocked) = instant_upload_blocked {
                 // Stop from the recording controls has no error line of its
@@ -1696,7 +1757,8 @@ impl RecordingController {
                 }
                 return Err(anyhow::Error::new(blocked));
             }
-            bail!("recording saved locally but upload did not complete: {error}");
+            // `error` is a sentence already (`api_error::user_message`).
+            return Err(anyhow!(error));
         }
 
         Ok(RecordingMetadata {
@@ -2069,21 +2131,6 @@ impl RecordingController {
         result
     }
 
-    pub async fn discard_local_recording(&self, file_path: &std::path::Path) -> Result<()> {
-        let _start_gate = self
-            .start_restart_gate
-            .try_lock()
-            .map_err(|_| anyhow!("wait for the current recording or upload to finish"))?;
-        if self.state.lock().phase != RecordingPhase::Idle
-            || self.active.lock().is_some()
-            || self.upload_in_flight()
-        {
-            bail!("wait for the current recording or upload to finish");
-        }
-        crate::recording_files::remove_local_recording_artifacts(file_path).await?;
-        Ok(())
-    }
-
     /// Cancels this Local take's Upload to Clipy, and nothing else: a no-op
     /// unless that take's upload is the one running.
     pub async fn cancel_local_take_upload<R: Runtime>(
@@ -2206,13 +2253,13 @@ impl RecordingController {
                 result?;
                 return Ok(());
             }
-            if active.file_path.exists() {
-                if let Err(e) = std::fs::remove_file(&active.file_path) {
-                    tracing::warn!(
-                        "failed to delete cancelled recording {}: {e:#}",
-                        active.file_path.display()
-                    );
-                }
+            if let Err(e) =
+                crate::recording_files::remove_local_recording_artifacts(&active.file_path).await
+            {
+                tracing::warn!(
+                    "failed to delete cancelled recording {}: {e:#}",
+                    active.file_path.display()
+                );
             }
         }
         self.set_phase(app, RecordingPhase::Idle, None);
@@ -2287,7 +2334,10 @@ pub(crate) async fn list_recoverable_recordings_in_dir(
             }
             continue;
         }
-        if age >= LOCAL_RECOVERY_RETENTION {
+        let pending = None;
+        // One whose upload is owed stays until it is on Clipy or the user
+        // deletes it, however long the connection is away.
+        if age >= LOCAL_RECOVERY_RETENTION && pending.is_none() {
             if let Err(err) = crate::recording_files::remove_local_recording_artifacts(&path).await {
                 tracing::warn!(
                     recording_id,
@@ -2335,6 +2385,7 @@ pub(crate) async fn list_recoverable_recordings_in_dir(
             bytes: metadata.len(),
             updated_at_ms,
             expires_at_ms: updated_at_ms + LOCAL_RECOVERY_RETENTION.as_millis() as u64,
+            pending,
         });
     }
     recoverable.sort_by_key(|recording| std::cmp::Reverse(recording.updated_at_ms));
@@ -5835,6 +5886,7 @@ async fn start_capture<R: Runtime>(
         mode,
         webcam,
         audio: audio.clone(),
+        max_height: video.max_height,
         screen: Some(screen),
         // `mic` is already Option<MicCapturer> (None when include_mic=false).
         mic,
@@ -8166,6 +8218,7 @@ async fn start_capture<R: Runtime>(
         mode,
         webcam,
         audio: audio.clone(),
+        max_height: video.max_height,
         shutdown_tx: Some(shutdown_tx),
         pump_task: Some(pump_task),
         ticker_task: Some(ticker_task),
@@ -9890,6 +9943,7 @@ mod cursor_sidecar_tests {
             mode: RecordingMode::Instant,
             webcam: None,
             audio: AudioOptionsDto::default(),
+            max_height: None,
             shutdown_tx: None,
             pump_task: None,
             ticker_task: None,
@@ -9943,6 +9997,7 @@ mod cursor_sidecar_tests {
             mode: RecordingMode::Instant,
             webcam: Some(webcam.clone()),
             audio: AudioOptionsDto::default(),
+            max_height: None,
             shutdown_tx: None,
             pump_task: None,
             ticker_task: None,
@@ -13071,5 +13126,44 @@ mod linux_live_recording_tests {
             assert!(lb_chunks > 0, "no system audio");
         }
         assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    }
+}
+
+#[cfg(test)]
+mod upload_after_stop_tests {
+    use super::*;
+    use crate::upload::UploadPulse;
+
+    fn let_go(opened: bool, sent: bool, quiet: u64, since_stop: u64) -> bool {
+        let quiet_for = Duration::from_secs(quiet);
+        upload_gets_nowhere(
+            UploadPulse { opened, quiet_for, sent },
+            Duration::from_secs(since_stop),
+        )
+    }
+
+    #[test]
+    fn a_slow_upload_that_moves_keeps_the_recorder() {
+        assert!(!let_go(true, false, 3, 600));
+        assert!(!let_go(true, false, 19, 600));
+        assert!(let_go(true, false, 20, 600));
+    }
+
+    #[test]
+    fn a_take_that_never_reached_clipy_is_let_go_sooner() {
+        assert!(!let_go(false, false, 300, 3));
+        assert!(let_go(false, false, 300, 4));
+    }
+
+    #[test]
+    fn the_last_step_is_waited_for_longer() {
+        assert!(!let_go(true, true, 45, 600));
+        assert!(let_go(true, true, 60, 600));
+    }
+
+    #[test]
+    fn quiet_before_stop_does_not_count() {
+        // Paused for five minutes, then stopped a second ago.
+        assert!(!let_go(true, false, 300, 1));
     }
 }

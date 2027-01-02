@@ -85,6 +85,8 @@ pub struct UploadProgressDto {
 #[serde(rename_all = "snake_case")]
 pub enum UploadStatus {
     Idle,
+    /// Recording to disk while Clipy's server has not answered yet.
+    Waiting,
     Uploading,
     Completing,
     Completed,
@@ -105,6 +107,27 @@ pub struct RecoverableRecordingDto {
     pub bytes: u64,
     pub updated_at_ms: u64,
     pub expires_at_ms: u64,
+    /// How its upload stands. Absent for a recording whose take never got to
+    /// Stop (a crash) or one from before uploads were kept track of: only
+    /// those ask to be recovered, and only those are deleted after a week.
+    pub pending: Option<PendingUploadDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PendingUploadDto {
+    pub state: PendingUploadStateDto,
+    pub uploaded_bytes: u64,
+    /// Why Clipy refused it, or why it cannot be reached from this network.
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingUploadStateDto {
+    Waiting,
+    Uploading,
+    Held,
+    Refused,
 }
 
 /// Local recording context consumed by the native Mac Studio window.

@@ -520,6 +520,7 @@ mod tests {
                 bytes_uploaded: 280 * 1024 * 1024,
                 backpressure: false,
                 failed: false,
+                network_blocked: false,
             }),
             resources: ResourceSnapshot {
                 process_memory_bytes: Some(512 * 1024 * 1024 + 300 * 1024),
@@ -602,6 +603,7 @@ mod tests {
             bytes_uploaded: 10,
             backpressure: false,
             failed: true,
+            network_blocked: false,
         });
         let props = properties(failed.into_event("rec-1"));
         assert_eq!(props["reason_code"], json!("upload_failed"));

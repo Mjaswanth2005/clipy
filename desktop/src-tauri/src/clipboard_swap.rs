@@ -3,9 +3,10 @@
 //! Pasting means putting the dictated words on the clipboard and pressing
 //! ⌘V / Ctrl+V. What the user had copied (an image, files, styled text) is
 //! saved first and put back once the paste is done, so dictating never costs
-//! them their copy. The words stay on the clipboard only when they did not
-//! land, for the user to paste by hand (`paste_fallback`). VoiceInk behaves
-//! the same way.
+//! them their copy. The words stay on the clipboard when they did not land,
+//! for the user to paste by hand (`paste_fallback`), and always after a Show
+//! take (`words_stay`): those come with a recording, and making one again
+//! costs more than copying something again.
 //!
 //! One paste, in order:
 //! 1. `begin` saves the clipboard and writes the words, marked transient so
@@ -15,12 +16,14 @@
 //! 3. `wait_until_taken` says whether the app read the words. Only macOS can
 //!    tell: the words go up as a promise, and the app's read asks for them.
 //! 4. `settle` puts the old clipboard back a moment later when the paste
-//!    landed, or leaves the words as an ordinary copy when it did not.
+//!    landed, or leaves the words as an ordinary copy when it did not or
+//!    when they are to stay.
 //!
 //! Rules that keep it safe:
 //! - Nothing is put back once anything else was copied: the newer copy wins.
 //! - A second paste before the first gave the clipboard back takes over what
 //!   the first one saved, so the user's copy is never swapped for old words.
+//!   Words that are to stay count as the user's copy.
 //! - A clipboard that cannot be saved in full (too large, an app that does
 //!   not hand over its data in time) is not put back in part: the words stay,
 //!   as an ordinary copy.
@@ -77,6 +80,8 @@ struct Lent {
     count: i64,
     /// The history watcher had already handled what was saved.
     seen: bool,
+    /// The words, when they stay instead of what was saved (`words_stay`).
+    words: Option<String>,
 }
 
 static LENT: Mutex<Option<Lent>> = Mutex::new(None);
@@ -134,6 +139,11 @@ pub(crate) async fn begin(app: &AppHandle, text: &str) -> Result<Paste, String> 
         .await?
         .filter(|lent| native::still_ours(lent.count));
     let (saved, seen) = match earlier {
+        Some(Lent { words: Some(words), .. }) => {
+            let keeper = app.clone();
+            blocking(move || keep(&keeper, &words)).await?;
+            save(app).await
+        }
         Some(lent) => (Some(lent.saved), lent.seen),
         None => save(app).await,
     };
@@ -148,7 +158,7 @@ pub(crate) async fn begin(app: &AppHandle, text: &str) -> Result<Paste, String> 
     let written = blocking(move || write(true, || native::lend(&writer, &words))).await;
     match written {
         Ok(count) => {
-            *LENT.lock() = Some(Lent { id, saved, count, seen });
+            *LENT.lock() = Some(Lent { id, saved, count, seen, words: None });
             Ok(Paste { id: Some(id) })
         }
         Err(error) => {
@@ -211,6 +221,13 @@ async fn blocking<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// The words of `paste` stay on the clipboard, landed or not.
+pub(crate) fn words_stay(paste: Paste, text: &str) {
+    if let Some(lent) = LENT.lock().as_mut().filter(|lent| Some(lent.id) == paste.id) {
+        lent.words = Some(text.to_string());
+    }
 }
 
 /// Call right before the paste key: reads before it are not the paste.
@@ -288,7 +305,8 @@ impl Patience {
 }
 
 /// Ends the paste. `landed`: the old clipboard comes back shortly, in the
-/// background. Otherwise the words stay as an ordinary copy. Either way
+/// background (or the words become an ordinary copy then: `words_stay`).
+/// Otherwise the words stay as an ordinary copy. Either way
 /// nothing happens if something else was copied since.
 pub(crate) async fn settle(app: &AppHandle, paste: Paste, text: &str, landed: bool, taken: Taken) {
     let Some(id) = paste.id else { return };
@@ -336,13 +354,21 @@ fn give_back(app: &AppHandle, id: Option<u64>) {
         tracing::info!("clipboard not put back: something else was copied");
         return;
     }
+    if let Some(words) = &lent.words {
+        match keep(app, words) {
+            Ok(_) => tracing::info!("the pasted words stay on the clipboard"),
+            Err(error) => tracing::warn!("pasted words could not be left on the clipboard: {error}"),
+        }
+        return;
+    }
     match write(lent.seen, || native::put_back(app, &lent.saved, lent.seen)) {
         Ok(_) => tracing::info!("clipboard put back after the paste"),
         Err(error) => tracing::warn!("clipboard could not be put back: {error}"),
     }
 }
 
-/// Clipy is quitting: the copy comes back now rather than never.
+/// Clipy is quitting: the copy comes back (or the words stay) now rather
+/// than never.
 pub(crate) fn on_exit(app: &AppHandle) {
     give_back(app, None);
 }
@@ -969,6 +995,23 @@ mod linux_live_tests {
         wait_for("the fifth paste", SOON, || pasted("fifth words"));
         on_exit(app);
         assert_eq!(text(app).as_deref(), Some("copied meanwhile"));
+
+        // A Show take's words stay, also when a dictation follows at once and
+        // when Clipy quits right after.
+        let show = paste(app, target, "show words\n");
+        words_stay(show, "show words\n");
+        end(app, show, "show words\n", true);
+        let after = paste(app, target, "after words\n");
+        end(app, after, "after words\n", true);
+        wait_for("the paste after the show", SOON, || pasted("after words"));
+        std::thread::sleep(RESTORE_BLIND + Duration::from_millis(500));
+        assert_eq!(text(app).as_deref(), Some("show words\n"));
+        let show = paste(app, target, "last show\n");
+        words_stay(show, "last show\n");
+        end(app, show, "last show\n", true);
+        wait_for("the last show paste", SOON, || pasted("last show"));
+        on_exit(app);
+        assert_eq!(text(app).as_deref(), Some("last show\n"));
 
         // An empty clipboard is empty again.
         app.clipboard().clear().unwrap();

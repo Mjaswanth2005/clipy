@@ -4747,25 +4747,22 @@ impl StartRecordingError {
                 level: refusal.level.clone(),
                 quota: refusal.quota.clone(),
             },
-            // A failure that knows its cause carries a message written for
-            // the user ("Update Windows…"), so show that alone.
-            None => match crate::capture::failure::of(err) {
-                Some(failure) => Self::message(crate::i18n::localize_message(failure.message())),
-                None if err
-                    .chain()
-                    .any(|cause| cause.is::<crate::recording::DiskSpaceRefusal>()) =>
-                {
-                    // The recorder offers another drive for this one.
-                    Self {
-                        code: Some("disk_space".to_string()),
-                        ..Self::message(format!("{err:#}"))
-                    }
-                }
-                // Otherwise keep the full context chain. These are local
-                // failures ("open ffmpeg MP4 encoder: …") where the
-                // breadcrumbs are the only diagnostic the user can forward.
-                None => Self::message(format!("{err:#}")),
+            // The recorder offers another drive for this one.
+            None if err.chain().any(|cause| cause.is::<crate::recording::DiskSpaceRefusal>()) => Self {
+                code: Some("disk_space".to_string()),
+                ..Self::message(format!("{err:#}"))
             },
+            // The webview reads which permission it was from this prefix and
+            // opens setup instead of showing the text.
+            None if format!("{err:#}").contains("permission_denied") => {
+                Self::message(format!("{err:#}"))
+            }
+            // A sentence, never the error chain. The chain is logged by
+            // `start_recording`, which Report a problem sends along.
+            None => Self::message(crate::api_error::user_message_or(
+                err,
+                crate::api_error::START_FAILED,
+            )),
         }
     }
 }
@@ -4838,7 +4835,10 @@ pub async fn start_recording(
             countdown_seconds.unwrap_or(DEFAULT_COUNTDOWN_SECONDS),
         )
         .await
-        .map_err(|e| StartRecordingError::from_anyhow(&e))?;
+        .map_err(|e| {
+            tracing::warn!("recording did not start: {e:#}");
+            StartRecordingError::from_anyhow(&e)
+        })?;
     // In-app tips: the first recording is recording now (past the
     // countdown). Talk and agent takes never come through here.
     crate::talk::tip_triggers::recording_started(&app, &recording_id, camera_only);
@@ -4975,11 +4975,9 @@ pub async fn stop_recording(
     app: AppHandle,
     rec: State<'_, RecordingController>,
 ) -> Result<RecordingMetadata, String> {
-    rec.stop(&app).await.map_err(|e| match crate::capture::failure::of(&e) {
-        // A known cause (a network refusing Clipy's certificate) carries a
-        // sentence written for the user; show it in their language.
-        Some(failure) => crate::i18n::localize_message(failure.message()),
-        None => format!("{e:#}"),
+    rec.stop(&app).await.map_err(|e| {
+        tracing::warn!("stop ended in an error: {e:#}");
+        crate::api_error::user_message(&e)
     })
 }
 

@@ -21,7 +21,7 @@ const PILL =
   "shrink-0 rounded-full border border-strong px-3.5 py-1.5 text-[13px] font-semibold text-ink-text transition-colors hover:border-flash-500/50 hover:bg-flash-500/10 hover:text-flash-600";
 
 /** The lesson, in the order a take happens. Pictures and words are the tips'. */
-const STEPS = ["talkIntro", "talkPoint", "talkPasted", "talkHandsFree", "talkHandsFreeStop"] as const;
+const STEPS = ["talkIntro", "holdToPoint", "talkPasted", "talkHandsFree", "talkHandsFreeStop"] as const;
 /** Long enough for each picture to play through and its words to be read. */
 const STEP_MS = 7000;
 

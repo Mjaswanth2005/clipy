@@ -110,7 +110,10 @@
       "doNeedsModel": "Do 会在这台电脑上把你说的话转成文字。请在 Clipy 设置的转录中下载转录模型，然后再按住按键。你也可以从 Clipy 菜单输入任务。",
       "practiceNotReady": "转写功能仍在准备中。请稍后再试。",
       "doScriptStep": "第 {n}/{of} 步：{step}",
-      "doSomeFailed": "脚本已运行完，有些步骤未通过。屏幕上的卡片会说明是哪些。"
+      "doSomeFailed": "脚本已运行完，有些步骤未通过。屏幕上的卡片会说明是哪些。",
+      "savedForLater": "你的录制已保存在这台电脑上。网络恢复后会自动上传。",
+      "savedUploaded": "你保存的录制已上传到 Clipy。打开 Clipy 即可复制链接。",
+      "savedRefused": "有一段保存的录制无法上传。打开 Clipy 查看原因。"
     },
     "windowTitles": {
       "whatsNew": "Clipy 新功能",
@@ -268,7 +271,11 @@
       "doKeyWrong": "这不是 OpenRouter 密钥。它以 sk-or- 开头。",
       "doKeyFailed": "密钥未更改：{reason}",
       "editMusicUnreadable": "Clipy 无法读取这个音乐文件。请试试 MP3、M4A 或 WAV。",
-      "editMusicGone": "音乐已不存在，请重新添加。"
+      "editMusicGone": "音乐已不存在，请重新添加。",
+      "unreachable": "无法连接到 Clipy。请检查网络连接后重试。",
+      "somethingWrong": "出了点问题。请重试，或在 Clipy 设置中报告。",
+      "startFailed": "Clipy 无法开始录制。请重试，或在 Clipy 设置中报告。",
+      "networkBlockedWaiting": "此网络阻止了 Clipy 的安全连接。换用其他网络后，录制会自动上传。"
     },
     "sources": {
       "chooseInSystemDialogLinux": "在系统对话框中选择"
@@ -1108,7 +1115,9 @@
       "studioOpens": "{status} · Studio 会自动打开",
       "creatingLink": "正在创建链接，将在浏览器中打开",
       "cancelUpload": "取消上传",
-      "cancel": "取消"
+      "cancel": "取消",
+      "inBackground": "在后台完成",
+      "noConnection": "无法连接到 Clipy，正在保存到这台电脑。"
     },
     "toast": {
       "openingStudio": "正在打开 Studio…",
@@ -1144,7 +1153,14 @@
       "sizeExpiry": "{size} · {expiry}后自动删除",
       "recovering": "正在恢复…",
       "recover": "恢复",
-      "discard": "丢弃"
+      "discard": "丢弃",
+      "waitingTitle": "{count, plural, other {# 段录制等待上传}}",
+      "waitingBody": "已保存在这台电脑上，网络恢复后会自动上传。",
+      "waiting": "等待上传",
+      "uploading": "正在上传，{percent}%",
+      "held": "上传已停止",
+      "uploadNow": "上传",
+      "uploaded": "你的录制已上传到 Clipy"
     },
     "destination": {
       "label": "录制位置",

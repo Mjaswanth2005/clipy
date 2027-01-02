@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
+/// An upload that is still owed (`upload_queue.rs`) and the parts it has
+/// numbered so far (`upload.rs`), beside the MP4 they belong to.
+pub(crate) const PENDING_UPLOAD_SUFFIX: &str = "upload.json";
+pub(crate) const UPLOAD_PARTS_SUFFIX: &str = "upload-parts";
+
 async fn remove_uploaded_media(file_path: &Path) -> Result<()> {
     remove_uploaded_path(file_path, "recording").await?;
     Ok(())
@@ -38,6 +43,8 @@ fn recording_sidecar_paths(mp4_path: &Path) -> Result<Vec<PathBuf>> {
         "camera.mp4",
         "studio.json",
         "project.json",
+        PENDING_UPLOAD_SUFFIX,
+        UPLOAD_PARTS_SUFFIX,
     ]
     .into_iter()
     .map(|suffix| dir.join(format!("{stem}.{suffix}")))
@@ -106,6 +113,8 @@ mod tests {
             "camera.mp4",
             "studio.json",
             "project.json",
+            "upload.json",
+            "upload-parts",
         ];
         let expected = suffixes
             .into_iter()

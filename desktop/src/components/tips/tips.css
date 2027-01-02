@@ -625,7 +625,7 @@
   color: rgba(238, 240, 245, 0.75);
 }
 
-/* ── talkPoint (3.6 s): Control held, a glowing trail ─────────────────── */
+/* ── holdToPoint (3.6 s): Control held, a glowing trail ─────────────────── */
 
 .tip-point {
   --tip-loop: 3.6s;

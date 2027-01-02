@@ -25,3 +25,9 @@ export function recoveryErrorMessage(err: unknown, t: DesktopT = englishT): stri
   if (plain) return t(plain);
   return t("recovery.failed", { error: text });
 }
+
+/** A whole sentence from Rust, ready to sit inside one that goes on after it
+ *  ("Upload failed: {error}. The recording file is saved…"). */
+export function insideSentence(text: string): string {
+  return text.trim().replace(/[.。।]+$/u, "");
+}

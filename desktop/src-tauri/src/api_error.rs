@@ -225,11 +225,57 @@ pub(crate) fn is_tls_error(cause: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// The sentence to put in front of a user for any error. A structured refusal
-/// contributes only its own message — the `.context()` breadcrumbs above it
-/// ("start streaming upload: initiate raw streaming upload: …") are debugging
-/// aids, not copy.
+/// Shown when a request got no answer: no connection, or one too slow.
+pub const UNREACHABLE: &str = "Clipy couldn't be reached. Check your connection and try again.";
+
+/// Shown for an error nobody wrote a sentence for.
+pub const SOMETHING_WRONG: &str =
+    "Something went wrong. Try again, or report it in Clipy Settings.";
+
+/// The same when a recording did not start.
+pub const START_FAILED: &str =
+    "Clipy couldn't start recording. Try again, or report it in Clipy Settings.";
+
+/// The sentence to put in front of a user for any error, in their language.
+/// Never a chain: the `.context()` breadcrumbs ("start streaming upload:
+/// initiate raw streaming upload: …") are debugging aids, not copy. A
+/// timed-out start once filled the recorder's toast with them, address and
+/// all. Callers log the error itself.
 pub fn user_message(err: &anyhow::Error) -> String {
+    user_message_or(err, SOMETHING_WRONG)
+}
+
+/// `user_message`, with the sentence for an error that has none of its own.
+pub fn user_message_or(err: &anyhow::Error, fallback: &str) -> String {
+    if let Some(refusal) = refusal_of(err) {
+        return refusal.message.clone();
+    }
+    if let Some(failure) = crate::capture::failure::of(err).filter(|failure| !failure.technical) {
+        return crate::i18n::localize_message(failure.message());
+    }
+    if let Some(known) = err.chain().find_map(|cause| crate::i18n::known_message(&cause.to_string())) {
+        return known;
+    }
+    if is_certificate_blocked(err) {
+        return crate::i18n::localize_message(crate::capture::failure::NETWORK_BLOCKED_START);
+    }
+    if err.chain().any(|cause| cause.is::<reqwest::Error>()) {
+        return crate::i18n::localize_message(UNREACHABLE);
+    }
+    // An `anyhow!("…")` on its own is a sentence written where it happened
+    // ("a recording is already in progress"). One with layers, or one made
+    // from another error, is not.
+    let mut chain = err.chain();
+    let written = chain.next().filter(|_| chain.next().is_none() && crate::capture::failure::of(err).is_none());
+    match written {
+        Some(sentence) => sentence.to_string(),
+        None => crate::i18n::localize_message(fallback),
+    }
+}
+
+/// For an agent, which can act on the details: a refusal's own sentence, or
+/// the whole chain.
+pub fn diagnostic_message(err: &anyhow::Error) -> String {
     match refusal_of(err) {
         Some(refusal) => refusal.message.clone(),
         None => format!("{err:#}"),
@@ -460,8 +506,51 @@ mod tests {
     }
 
     #[test]
-    fn plain_errors_keep_their_full_context_chain() {
+    fn an_error_chain_is_for_agents_and_logs_never_for_people() {
         let err = anyhow::anyhow!("socket closed").context("initiate request");
-        assert_eq!(user_message(&err), "initiate request: socket closed");
+        assert_eq!(diagnostic_message(&err), "initiate request: socket closed");
+        assert_eq!(user_message(&err), SOMETHING_WRONG);
+        assert_eq!(user_message_or(&err, START_FAILED), START_FAILED);
+        // Written where it happened, so it is a sentence already.
+        let plain = anyhow::anyhow!("a recording is already in progress");
+        assert_eq!(user_message(&plain), "a recording is already in progress");
+    }
+
+    /// The error behind the overflowing toast: a request that
+    /// timed out, under every layer the start path adds.
+    #[tokio::test]
+    async fn a_timed_out_request_reads_as_a_sentence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://127.0.0.1:{port}/api/videos/raw-upload/initiate"))
+            .timeout(std::time::Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        let err = anyhow::Error::new(err)
+            .context("initiate request")
+            .context("initiate raw streaming upload");
+        let shown = user_message_or(&crate::capture::failure::initiate_failure(err), START_FAILED);
+        assert_eq!(shown, UNREACHABLE);
+    }
+
+    #[test]
+    fn a_written_sentence_is_found_under_its_layers() {
+        let known = "That display is no longer connected. Pick a screen, then retry.";
+        let err = anyhow::anyhow!(known).context("start screen capture");
+        assert_eq!(user_message(&err), known);
+        let tagged = crate::capture::failure::CaptureFailure::tag("screen_capture_failed", err);
+        assert_eq!(user_message(&tagged), known);
+    }
+
+    #[test]
+    fn the_plain_sentences_have_translations() {
+        for sentence in [UNREACHABLE, SOMETHING_WRONG, START_FAILED] {
+            assert!(crate::i18n::has_error_code(sentence), "{sentence}");
+        }
     }
 }

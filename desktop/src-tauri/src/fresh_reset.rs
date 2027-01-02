@@ -356,6 +356,7 @@ mod tests {
             crate::tips::ENABLED_STORE,
             crate::tips::SEEN_STORE,
             crate::tips::LAST_SHOWN_STORE,
+            crate::tips::POINT_SHOWN_STORE,
             "whats_new_seen_version",
             "features_tried",
             // Talk, dictionary, transcription.

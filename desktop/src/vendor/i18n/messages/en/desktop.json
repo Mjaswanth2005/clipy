@@ -110,7 +110,10 @@
       "doNeedsModel": "Do turns your words into text on this computer. Download a transcription model in Clipy Settings, Transcription, then hold the key again. You can also type a task from the Clipy menu.",
       "practiceNotReady": "Transcription is still getting ready. Try again in a moment.",
       "doScriptStep": "{n} of {of}: {step}",
-      "doSomeFailed": "Your script ran to the end, and some steps did not pass. The card on your screen says which."
+      "doSomeFailed": "Your script ran to the end, and some steps did not pass. The card on your screen says which.",
+      "savedForLater": "Your recording is saved on this computer. It uploads by itself when your connection allows.",
+      "savedUploaded": "Your saved recording is on Clipy. Open Clipy to copy its link.",
+      "savedRefused": "A saved recording could not be uploaded. Open Clipy to see why."
     },
     "windowTitles": {
       "dictation": "Clipy dictation",
@@ -268,7 +271,11 @@
       "doKeyWrong": "That is not an OpenRouter key. One starts with sk-or-.",
       "doKeyFailed": "The key was not changed: {reason}",
       "editMusicUnreadable": "Clipy couldn't read that music file. Try an MP3, M4A or WAV.",
-      "editMusicGone": "The music is gone. Add it again."
+      "editMusicGone": "The music is gone. Add it again.",
+      "unreachable": "Clipy couldn't be reached. Check your connection and try again.",
+      "somethingWrong": "Something went wrong. Try again, or report it in Clipy Settings.",
+      "startFailed": "Clipy couldn't start recording. Try again, or report it in Clipy Settings.",
+      "networkBlockedWaiting": "This network blocks Clipy's secure connection. The recording uploads by itself on another network."
     },
     "sources": {
       "chooseInSystemDialogLinux": "Choose in the system dialog"
@@ -1700,7 +1707,9 @@
       "studioOpens": "{status} · Studio opens automatically",
       "creatingLink": "Creating your link, it opens in your browser",
       "cancelUpload": "Cancel upload",
-      "cancel": "Cancel"
+      "cancel": "Cancel",
+      "inBackground": "Finish in the background",
+      "noConnection": "Clipy can't be reached. Saving to this computer."
     },
     "toast": {
       "openingStudio": "Opening Studio…",
@@ -1737,7 +1746,14 @@
       "sizeExpiry": "{size} · auto-deletes in {expiry}",
       "recovering": "Recovering…",
       "recover": "Recover",
-      "discard": "Discard"
+      "discard": "Discard",
+      "waitingTitle": "{count, plural, one {# recording waiting to upload} other {# recordings waiting to upload}}",
+      "waitingBody": "Saved on this computer. Uploads by itself when your connection allows.",
+      "waiting": "Waiting to upload",
+      "uploading": "Uploading, {percent}%",
+      "held": "Upload stopped",
+      "uploadNow": "Upload",
+      "uploaded": "Your recording is on Clipy"
     },
     "destination": {
       "label": "Recording destination",
@@ -2963,9 +2979,9 @@
       "body": "Press <key></key> once more and Clipy pastes what you said. Press <esc></esc> to throw it away.",
       "note": "Takes can run for up to ten minutes."
     },
-    "talkPoint": {
-      "title": "Point while you talk",
-      "body": "Hold <point></point> and move the pointer. A glowing trail marks what you mean.",
+    "holdToPoint": {
+      "title": "Hold Control to point at things",
+      "body": "Hold <point></point> and move the pointer while you tell your AI agent what to do.",
       "note": "Your AI agent sees “this one” and “over there” exactly where you pointed."
     },
     "talkPasted": {

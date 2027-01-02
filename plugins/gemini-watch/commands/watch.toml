@@ -1,7 +1,6 @@
-# Generated from plugins/watch/skills/watch/SKILL.md by scripts/gen-gemini-watch.mjs.
-# Do not edit by hand: run `node scripts/gen-gemini-watch.mjs`; `pnpm test:plugins` checks it is in sync.
+# The Gemini CLI /watch command. It runs the Clipy CLI; the Claude plugin in plugins/watch has its own script.
 
-description = "Watch a YouTube video, a Loom link, an X (Twitter) post with a video or a video file for the user and answer questions about it with timestamps."
+description = "Watch a YouTube video, a Loom link, an X (Twitter) post or a video file for the user and answer questions about it with timestamps."
 prompt = '''
 # Watch a video
 
@@ -12,7 +11,7 @@ If that is empty (you picked this skill up on your own), take the video and the
 question from the user's latest message.
 
 The first argument is the video: a YouTube URL, a Loom share link, a link to an
-X (Twitter) post with a video, or a path to a video file on this machine. Everything after it is the question. If the path
+X (Twitter) post, with or without a video, or a path to a video file on this machine. Everything after it is the question. If the path
 has spaces, the user may have quoted it; treat the quoted part as the video. If
 there is no argument at all, ask which video to watch and stop.
 
@@ -87,20 +86,32 @@ videos in the post.
 clipy context import '<url>' --json
 ```
 
-No X account and no login: the post is read from X's public embed service on
-this machine and its video is downloaded to this machine, never to Clipy. X
+No X account is needed, but the user has to be signed in to Clipy (`clipy whoami`
+works). X rarely shows a post to a signed-out reader, so the command sends the
+post's link, and nothing else, to Clipy's server, which reads the post. You get
+its whole text, its photos as files in `photos/`, the post it quotes, the X
+Article it opens, and its video if it has one. If the command fails with
+`x_unreachable` because nobody is signed in, tell the user to run `clipy login`
+(free) and import again. Add `--local` if the user wants nothing asked of Clipy;
+most posts then cannot be read. When something is missing, `warnings`
+in the JSON says what, and gives the ways to get it: pass that on.
+
+A video is downloaded to this machine, never to Clipy. X
 publishes no captions, so the video is transcribed on this machine by the same
-on-device speech model as a video file. Before the first X import, run
-`clipy local status` and, if the model or the speech engine is missing, give
+on-device speech model as a video file. If the result says the speech model or
+engine is missing, give
 the user the one-time setup described under "A video file on this machine" and
-wait until they have run it. If the user has a caption file, add
+import again once they have run it. If the user has a caption file, add
 `--transcript <file.vtt>` instead. Do not add `--sync`, `--language`, `--tag`, `--folder` or
 `--no-frames`: they do not apply to X and are refused with `invalid_args`.
 `--out <dir>` names the take folder itself, which must be new or empty.
 
 If a global `clipy` answers with `invalid_url` and says direct media URLs are
-not supported yet, it is older than 0.23.0 and cannot read X posts. Tell the
-user to update it (the README's "What you need" has the step), and stop.
+not supported yet, it is older than 0.23.0 and cannot read X posts. If it
+answers `no_video` to a plain post link, it is older than 0.31.0 and reads only
+posts with a video. If it answers `x_unreachable` while the user is signed in, it
+may be older than 0.31.1, which reads posts that X does not show. Tell the user to
+update it (the README's "What you need" has the step), and stop.
 
 ### A video file on this machine
 
@@ -157,14 +168,18 @@ With `--json` the command prints one JSON object.
   `recording.arec`, and `dir`, its folder, which also holds the screenshots
   under `frames/`. For an X post, `source` names the post's `url`, its
   `author` and which `video` it was (`index` of `of`, and `fromQuoted` when the
-  video belongs to a post it quotes).
+  video belongs to a post it quotes). `photos` lists its photos and their files,
+  and `article` the X Article it opens: when `whole` is false, only its first
+  lines are there, so do not answer as if you had read it. `"type": "post"` means
+  there was no video.
 - A failure prints `"ok": false` with `error`, and with `code` and
   `remediation` for the failures in the table below. A `--local` failure may
   carry only `error` (and `keptVideo` when the video was saved); read it.
 
 Read `recording.arec` with the Read tool. It is Markdown. When the question is
 about something on screen and the AREC lists key moments with frames, read the
-frame images it names. For a YouTube or Loom link each frame sits in the
+frame images it names. For an X post with photos, read the files under
+`photos/` too. For a YouTube or Loom link each frame sits in the
 transcript at its timestamp, with the reason it was picked; the frames are
 samples, so when the answer depends on a moment that has none, run the import
 again with `--frame-at <time>`: it reuses the saved video and adds that frame. Check `warnings` in the JSON: a transcript gap or a
@@ -203,10 +218,10 @@ Read `code` and `remediation` from the JSON and act on them:
 | `code` | What to do |
 |---|---|
 | `no_captions` | The video has no usable captions. If the error lists other languages, re-run with `--language <code>`. Otherwise offer `--transcript <file.vtt>`, or, if the user has the video file, a `--local` import of it. If the error says local files cannot be transcribed, this CLI has no on-device transcription: see the note under "A video file on this machine". |
-| `invalid_url` | Only a single video works, not a channel, playlist, folder or search page, an X profile, Space or Article. The Loom link or X post must exist. Ask for the video's own link. |
+| `invalid_url` | Only a single video works, not a channel, playlist, folder or search page, an X profile or a Space, and an X Article only by the link of the post that published it. The Loom link or X post must exist. Ask for the video's own link. |
 | `invalid_args` | A flag was passed that does not apply to an X post. Run the same command without the flag the error names. |
-| `no_video` | The X post has photos or text only. Tell the user there is nothing to watch and ask for a post with a video. |
-| `x_unreachable` | X did not answer. Wait a moment and try once more. |
+| `no_video` | The link ends in `/video/<n>`, or `--transcript` was given, and the X post has no video. Import the post's own link without them to read its text and photos. If you did that, the CLI is older than 0.31.0: see "An X (Twitter) post". |
+| `x_unreachable` | X did not show the post. The error says whether the user has to run `clipy login` first, or why Clipy could not read it either. If it names neither, wait a moment and try once more. |
 | `source_unreadable` | The path is not a readable file. Paths are relative to the current folder; check it exists and quote it if it has spaces. |
 | `source_private` | The Loom video is private or password protected, or the X post is from a protected account, deleted or age-restricted. Ask for a public link. Clipy does not sign in to X. |
 | `loom_unreachable` | Loom did not answer. Wait a moment and try once more. |

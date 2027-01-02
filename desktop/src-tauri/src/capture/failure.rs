@@ -22,6 +22,9 @@ pub struct CaptureFailure {
     pub reason: &'static str,
     pub error_name: Option<String>,
     message: String,
+    /// `message` is an error chain, for logs and agents: people get a general
+    /// sentence instead (`api_error::user_message`).
+    pub technical: bool,
     /// Counts sent beside the reason on `recording_failed` (each key must be
     /// on the server's recording-journey allowlist).
     measures: Vec<(&'static str, serde_json::Value)>,
@@ -33,6 +36,7 @@ impl CaptureFailure {
             reason,
             error_name: None,
             message: message.into(),
+            technical: false,
             measures: Vec::new(),
         }
     }
@@ -55,8 +59,8 @@ impl CaptureFailure {
         &self.message
     }
 
-    /// Give an untyped start error a reason without changing what the user
-    /// reads. A server refusal and an error that already has a reason are
+    /// Give an untyped start error a reason. Its text is kept for the log,
+    /// and shown only where it was a sentence written for the user. A server refusal and an error that already has a reason are
     /// returned untouched, so the most specific reason always wins.
     ///
     /// The tagged failure also gets an `error_name` read from the error
@@ -67,7 +71,21 @@ impl CaptureFailure {
             return err;
         }
         let error_name = untyped_error_name_of(&err);
-        anyhow::Error::new(Self::new(reason, format!("{err:#}")).with_error_name(error_name))
+        let unanswered = err.chain().any(|cause| cause.is::<reqwest::Error>());
+        let written = unanswered
+            .then(|| crate::api_error::UNREACHABLE.to_string())
+            .or_else(|| {
+                let mut layers = err.chain().map(|cause| cause.to_string());
+                layers.find(|layer| crate::i18n::known_message(layer).is_some())
+            });
+        let failure = match written {
+            Some(sentence) => {
+                tracing::error!("{reason}: {err:#}");
+                Self::new(reason, sentence)
+            }
+            None => Self { technical: true, ..Self::new(reason, format!("{err:#}")) },
+        };
+        anyhow::Error::new(failure.with_error_name(error_name))
     }
 }
 

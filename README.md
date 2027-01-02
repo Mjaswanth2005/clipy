@@ -121,6 +121,7 @@ and a team library: 7-day free trial, no card needed.
 - [What is in this repository](#what-is-in-this-repository)
 - [Where your data goes](#where-your-data-goes)
 - [FAQ](#faq)
+- [Sponsors](#sponsors)
 - [Contribute](#contribute)
 - [License](#license)
 
@@ -179,9 +180,9 @@ Then hand it any video and ask:
 /watch ./demo.mov summarize this
 ```
 
-No account and no login. YouTube captions and Loom transcripts are fetched on
-your machine, an X post's video is downloaded and transcribed on your machine,
-and a video file is transcribed on your machine. Claude answers
+No account and no login. The plugin works on your machine with yt-dlp and
+ffmpeg, and sends nothing to Clipy. A video with no captions needs a caption
+file, or whisper with a model already on your machine. Claude answers
 with the timestamps behind each claim, so you can check them in seconds.
 Details in [plugins/watch](plugins/watch/README.md).
 
@@ -576,10 +577,10 @@ see how `planMoments` is called.
 | `packages/transcribe` | Turns speech into timestamped segments: downloadable on-device models, or your own key for OpenAI, Groq, Deepgram, AssemblyAI, ElevenLabs, Gemini, Rev.ai or Speechmatics. |
 | `plugins/clipy` | The plugin for Claude chat, Cowork and Claude Code that reads your Clipy recordings through the hosted Clipy connector. |
 | `plugins/watch` | The Claude Code plugin that lets an agent watch any video. |
-| `plugins/record` | The Claude Code plugin that records your screen through the Clipy app (Mac, Windows) or Clipy Local (also Linux) so you can show an agent what you mean. |
+| `plugins/record` | The Claude Code plugin that reads a recording you made with the Clipy app or Clipy Local, so you can show an agent what you mean. |
 | `plugins/agent-recorder` | The Claude Code plugin and Codex skill that lets an agent on Linux record its own screen and hand you a short video. Made for t3os. |
 | `plugins/clipy-record` | The Record with Clipy button above the prompt in Claude Code. |
-| `plugins/gemini-watch` | The Gemini CLI extension with the same `/watch` command, generated from the Claude watch skill. |
+| `plugins/gemini-watch` | The Gemini CLI extension with a `/watch` command that runs the Clipy CLI. |
 
 ## Where your data goes
 
@@ -599,7 +600,7 @@ running on your machine with Ollama or LM Studio.
 | A model provider (OpenRouter, OpenAI, Gemini, Groq or a custom URL) | The transcript text, the labels of what you clicked, and a bounded sample of pointer and key events go to that provider, under its terms. Video and screenshots do not. With OpenRouter, requests also name the app (`HTTP-Referer: https://clipy.online`, `X-Title: Clipy`), as OpenRouter asks apps to. |
 | On-device transcription | Nothing: the audio stays on your machine. |
 | A transcription key (OpenAI, Groq, Deepgram, AssemblyAI, ElevenLabs, Gemini, Rev.ai or Speechmatics) | The audio goes to that provider, under its terms. Speechmatics uses its EU1 endpoint, and Clipy asks it to delete the job (audio and transcript) when the run ends. |
-| Watching an X post (`/watch` or `clipy context import <x-post-url>`) | The post's id goes to X's public embed service, and the video is downloaded from X to your machine. No X account is used, and nothing goes to Clipy. |
+| Watching an X post with `clipy context import <x-post-url>` | The post's id goes to X's public embed service. X rarely shows a post that way, so if you are signed in to Clipy, the post's link, and nothing else, goes to Clipy, which reads it whole. Its photos and video are downloaded from X to your machine. No X account is used. Signed out, or with `--local`, nothing goes to Clipy. |
 | Meeting notes from a model provider | The meeting transcript, with speaker names, goes to that provider, under its terms. With Ollama or LM Studio, nothing leaves your machine. See [meeting notes](docs/meetings.md#where-your-data-goes). |
 
 ### Keep recordings on your computer
@@ -607,8 +608,7 @@ running on your machine with Ollama or LM Studio.
 Signed in to the Clipy app, your recordings are transcribed online by default. To keep them, audio included, on your
 computer:
 
-- **For one recording:** add `--on-device` to `clipy session start --local --source mac-screen`, or tell Claude "keep
-  this one on my computer" with `/record`.
+- **For one recording:** add `--on-device` to `clipy session start --local --source mac-screen`.
 - **For every recording your agent starts:** `clipy speech on-device`, or `npx -y @clipy/cli@latest setup --on-device`
   when you set up. `clipy speech online` goes back.
 - **For the ones you start in the app too:** **Settings**, **Transcription**, **Keep recordings on this Mac** (or PC).
@@ -662,6 +662,14 @@ screenshots and transcript stay on your machine unless you configure a model or 
 hosted Clipy app signed in, Local keeps the video and screenshots on your computer and sends the audio to Clipy for the
 transcript, unless you [turn that off](#keep-recordings-on-your-computer), and Cloud uploads the recording so you get a
 link to share. See [Where your data goes](#where-your-data-goes) and [hosted vs. local](docs/hosted-vs-local.md).
+
+## Sponsors
+
+Clipy is an open-source AI screen recorder, and sponsors help pay for the work
+behind it. Your logo can go here, in front of people who work with AI agents
+such as Claude, Codex and Cursor. Spots start at $25 a month.
+
+[See the tiers and become a sponsor](SPONSORS.md)
 
 ## Contribute
 
