@@ -1,8 +1,8 @@
 {
   "name": "watch",
   "displayName": "Watch",
-  "version": "1.2.0",
-  "description": "Ask Claude about a video. /watch takes a YouTube video, a Loom link, an X (Twitter) post or a video file, reads the words and a few screenshots with yt-dlp and ffmpeg on your computer, and answers with timestamps.",
+  "version": "1.3.0",
+  "description": "Ask Claude about a video. /watch takes a YouTube video, a Loom link, an X (Twitter) post with a video, or a video file, reads the words and a few screenshots with yt-dlp and ffmpeg on your computer, and answers with timestamps.",
   "author": {
     "name": "Clipy",
     "url": "https://clipy.online"

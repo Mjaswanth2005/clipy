@@ -1,7 +1,7 @@
 # Watch: let Claude watch any video
 
 This plugin gives Claude Code a `/watch` command. Point it at a YouTube video, a
-Loom link, an X (Twitter) post or a video file, ask a question, and Claude
+Loom link, an X (Twitter) post with a video, or a video file, ask a question, and Claude
 answers with the timestamps that back it up.
 
 ```text
@@ -27,9 +27,8 @@ No account, no login and no API key.
 
 | Program | What for |
 |---|---|
-| [Node.js](https://nodejs.org) 18 or later | Runs the plugin's script |
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | YouTube, Loom and X links |
-| [ffmpeg](https://ffmpeg.org) | Screenshots, and video files |
+| [ffmpeg](https://ffmpeg.org) | Screenshots, and joining the picture and sound of a download |
 | [whisper](https://github.com/openai/whisper), optional | The words of a video that has no captions |
 
 The plugin installs none of these. If one is missing, Claude says which and
@@ -37,46 +36,41 @@ stops.
 
 ## How it works
 
-The plugin is one skill and one script,
-[`watch.mjs`](skills/watch/scripts/watch.mjs), which you can read. It runs on
-your computer:
+The plugin is one Markdown skill,
+[`SKILL.md`](skills/watch/SKILL.md), and nothing else: no script, no package and
+no server. It tells Claude which yt-dlp and ffmpeg commands to run on your
+computer, and Claude Code asks you before it runs them, unless your permission settings allow them:
 
-1. For a link, yt-dlp reads the captions and downloads the video (720p where the site
-   offers it).
-2. ffmpeg finds where the picture changes and saves a screenshot of each place.
-3. If there are no captions, whisper writes the words, when you have it and one
-   of its models (`tiny`, `base`, `small` or `turbo`) is already on your
-   computer. A caption file next to the video, or one you name, works too.
-4. The script writes a folder, `watch-<title>`, in the current folder:
-   `recording.arec` with the transcript and timestamps, `frames/` with the
-   screenshots, and the video. Claude reads the first two.
+1. For a link, yt-dlp saves the captions and the video (720p where the site
+   offers it) in a folder, `watch-<name>`, in the current folder. Ask only for
+   what was said and the video is not downloaded.
+2. Claude reads the captions, and ffmpeg takes screenshots spread over the video
+   and at the moments that matter to your question.
+3. Claude answers with timestamps.
 
-For an X post without a video, the script saves the text and the photos instead.
-X shares only the start of a very long post, and often does not show a post
-this way at all. Then paste its text, or give Claude the video file.
+A video with no captions needs a caption file (`.srt` or `.vtt`) next to it, or
+whisper. Loom and X videos usually have none. For an X post without a video,
+paste its text.
 
-A video over an hour long gets its captions only, unless you ask for screenshots.
-The video is not downloaded when you ask for words only and it has no captions.
-You can delete the folder at any time.
+A video over an hour long gets its captions only, unless you ask for
+screenshots. You can delete the folder at any time.
 
-`recording.arec` is plain Markdown in [AREC](https://arecformat.org), an open
-format for recordings that AI agents read. Give `/watch` the path of an `.arec`
-file you already have and Claude reads that.
+Ask Claude to keep the result and it writes `recording.arec`: plain Markdown in
+[AREC](https://arecformat.org), an open format for recordings that AI agents
+read. Give `/watch` the path of an `.arec` file you already have and Claude reads
+that.
 
 ## Privacy
 
-- **What goes out:** the request for the video you asked about, from your
-  computer to the site that hosts it: YouTube, Loom or X. yt-dlp makes it, and for
-  a Loom video the script also asks Loom for its transcript. A post
-  without a video is read from X's public embed service
-  (`cdn.syndication.twimg.com`) and its photos from `pbs.twimg.com`.
+- **What goes out:** yt-dlp asks the site that hosts the video you named
+  (YouTube, Loom or X) for it, from your computer.
 - **What the plugin sends to us or anyone else:** nothing. It does not contact
   Clipy, and it has no tracking.
 - It does not read your browser's cookies or any password or key.
-- **What stays on your computer:** the `watch-<title>` folder. The plugin
-  changes no settings. Python may keep a cache for yt-dlp and whisper, as it
-  does when you run them yourself.
-- Claude reads the transcript and the screenshots, so they become part of your
+- **What stays on your computer:** the `watch-<name>` folder. The plugin changes
+  no settings. yt-dlp may keep a cache, and whisper keeps the model it downloads,
+  as they do when you run them yourself.
+- Claude reads the captions and the screenshots, so they become part of your
   Claude Code conversation.
 
 ## More

@@ -247,8 +247,8 @@ command:
 - [video-to-markdown](https://github.com/clipy-recorder/video-to-markdown)
   turns a YouTube video, a Loom link or a video file into a Markdown file with
   the transcript, key moments and screenshots.
-- [clipy-mcp](https://github.com/clipy-recorder/clipy-mcp)
-  is the screen recording MCP server, for any MCP client.
+- [screen-recorder-mcp](https://github.com/clipy-recorder/screen-recorder-mcp)
+  is the screen recorder MCP server, for any MCP client.
 
 ## How it works
 
@@ -640,7 +640,7 @@ Claude gets each click, what you said at that moment and a screenshot, so you do
 
 **Does it work with Codex and Cursor?**
 Yes. `npx @clipy/cli@latest setup codex` (or `cursor`, `windsurf`, `opencode`) installs the skill and the
-[MCP server](https://github.com/clipy-recorder/clipy-mcp). Any agent that reads files can read a
+[MCP server](https://github.com/clipy-recorder/screen-recorder-mcp). Any agent that reads files can read a
 `recording.arec`.
 
 **How do I turn a video into Markdown?**

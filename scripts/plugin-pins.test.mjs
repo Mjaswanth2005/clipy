@@ -62,6 +62,12 @@ for (const file of files.filter((f) => /^plugins\/(record|watch)\//.test(relativ
   assert.doesNotMatch(readFileSync(file, "utf8"), /@clipy\/cli|\bclipy (?:context|session|sources|local|models|speech|login|doctor)\b/, `${relative(root, file)}: this plugin must not use the Clipy CLI`);
 }
 assert.deepEqual(installs, [], installs.join("\n"));
+// Only a Verified organization may ship scripts or other program files there.
+for (const file of walk(pluginsDir)) {
+  const rel = relative(root, file).replaceAll("\\", "/");
+  if (!/^plugins\/(record|watch)\//.test(rel)) continue;
+  assert.match(rel, /\.(md|txt|json|ya?ml|png|jpe?g|gif|webp|ico)$/, `${rel}: the Claude plugin directory refuses this file type`);
+}
 const cli = [...(versions.get("@clipy/cli") ?? [])];
 const distinct = new Set(cli.map((v) => v.split(" ")[0]));
 assert.ok(cli.length > 0, "expected the plugins to run @clipy/cli through npx");

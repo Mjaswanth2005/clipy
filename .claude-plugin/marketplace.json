@@ -22,7 +22,7 @@
     {
       "name": "watch",
       "source": "./plugins/watch",
-      "description": "/watch a YouTube video, a Loom link, an X (Twitter) post or a local video file, then ask about it. Answers cite timestamps.",
+      "description": "/watch a YouTube video, a Loom link, an X (Twitter) post with a video, or a local video file, then ask about it. Answers cite timestamps.",
       "category": "productivity",
       "tags": [
         "video",
